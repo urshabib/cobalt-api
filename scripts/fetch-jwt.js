@@ -2,26 +2,33 @@
 // ============================================================================
 // Cobalt JWT Farm — runs on GitHub Actions every 5 minutes
 //
-// Flow:
-//   1. Grab a Turnstile token (headless browser on the runner, or solver API)
-//   2. Exchange it for a cobalt session JWT (POST /session)
-//   3. Push the JWT to your Render API (POST /auth)
+// Fix applied: Turnstile blocks headless Chromium on CI runners. We now run
+// the browser HEADED under xvfb (GitHub runners have xvfb pre-installed),
+// which is what worked on the local PC. Plus retries and real error reporting.
 //
-// Env vars (set as GitHub Actions secrets):
-//   RENDER_AUTH_URL   — full URL of your Render auth endpoint,
-//                       e.g. https://your-app.onrender.com/auth
-//   RENDER_AUTH_SECRET — shared secret sent as x-auth-secret header
-//   CAPSOLVER_KEY     — (optional) CapSolver key; used as fallback if the
-//                       headless browser fails to get a token
-//   TURNSTILE_TOKEN   — (optional) manual token override for debugging
+// Env vars (GitHub Actions secrets):
+//   RENDER_AUTH_URL    — full URL, e.g. https://your-app.onrender.com/auth
+//   RENDER_AUTH_SECRET  — shared secret sent as x-auth-secret header
+//   CAPSOLVER_KEY       — (optional but RECOMMENDED) fallback solver if browser fails
+//   TURNSTILE_TOKEN     — (optional) manual token override
 // ============================================================================
 
 const { chromium } = require("playwright");
+const fs = require("fs");
 
 const API_BASE = "https://cobalt-api.meowing.de";
-const SITEKEY = "0x4AAAAAABhzartpLFFY4gsC"; // re-fetch from GET / if this changes
-
+const SITEKEY = "0x4AAAAAABhzartpLFFY4gsC";
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+// Capture browser console logs so Turnstile's own error codes show up in Actions
+function captureConsole(page, label) {
+  const lines = [];
+  page.on("console", (msg) => {
+    const t = msg.text();
+    if (/turnstile|error|captcha|challenge/i.test(t)) lines.push(`[${label}] ${t}`);
+  });
+  return lines;
+}
 
 // ---- Option A: solver API (no browser) ----
 async function solveWithCapsolver() {
@@ -49,10 +56,10 @@ async function solveWithCapsolver() {
   throw new Error("capsolver timed out");
 }
 
-// ---- Option B: headless browser on the runner ----
-async function browserToken() {
+// ---- Option B: browser token (HEADED under xvfb — headless gets blocked) ----
+async function browserTokenOnce() {
   const browser = await chromium.launch({
-    headless: true,
+    headless: false, // headed mode — Turnstile blocks the headless shell on CI
     args: [
       "--no-sandbox",
       "--disable-blink-features=AutomationControlled",
@@ -60,39 +67,86 @@ async function browserToken() {
       "--disable-dev-shm-usage",
     ],
   });
-  try {
-    const page = await browser.newPage();
-    await page.addInitScript(() => {
-      Object.defineProperty(navigator, "webdriver", { get: () => false });
-    });
-    await page.goto("https://cobalt.meowing.de", { wait: "load", timeout: 60000 });
-    await page.waitForFunction(() => !!window.turnstile, { timeout: 30000 });
-    for (let i = 0; i < 30; i++) {
-      const token = await page.evaluate(() => window.turnstile.getResponse());
-      if (token) return token;
-      await sleep(1000);
+
+  const page = await browser.newPage();
+  const logs = captureConsole(page, "browser");
+  await page.addInitScript(() => {
+    Object.defineProperty(navigator, "webdriver", { get: () => false });
+  });
+
+  const goto = await page.goto("https://cobalt.meowing.de", { wait: "load", timeout: 60000 }).catch((e) => {
+    throw new Error("goto failed: " + e.message);
+  });
+
+  // Wait for the Turnstile script to load and register window.turnstile
+  await page.waitForFunction(() => !!window.turnstile, { timeout: 30000 });
+
+  // Diagnose: did the widget actually render an iframe?
+  const widgetInfo = await page.evaluate(() => {
+    const el = document.getElementById("turnstile-widget");
+    return { hasIframe: !!(el && el.querySelector("iframe")), bodyLen: document.body.innerHTML.length };
+  });
+  console.log("widget state:", JSON.stringify(widgetInfo));
+
+  // Poll for a token, and if interactive mode requires a click, try clicking it
+  let token = null;
+  for (let i = 0; i < 45; i++) {
+    token = await page.evaluate(() => window.turnstile.getResponse());
+    if (token) return token;
+
+    // If no token after 10s, the widget may be waiting for a checkbox click.
+    if (i === 10) {
+      try {
+        const frame = page.frames().find((f) => f.url().includes("challenges.cloudflare.com"));
+        if (frame) await frame.click("#turn-staticCheckbox", { timeout: 5000 }).catch(() => {});
+      } catch {}
     }
-    throw new Error("browser did not issue a token within 30s");
-  } finally {
-    await browser.close();
+    await sleep(1000);
   }
+
+  // Take a screenshot so you can SEE why it failed in the Actions logs
+  try {
+    fs.writeFileSync("turnstile-fail.png", await page.screenshot());
+    console.log("screenshot saved: turnstile-fail.png");
+  } catch {}
+
+  if (logs.length) console.log("turnstile console logs:\n" + logs.join("\n"));
+  throw new Error("browser did not issue a token within 45s");
+}
+
+async function browserTokenWithRetries(maxAttempts = 3) {
+  let lastErr = null;
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    try {
+      console.log(`browser attempt ${attempt}/${maxAttempts}...`);
+      return await browserTokenOnce();
+    } catch (e) {
+      lastErr = e;
+      console.error(`attempt ${attempt} failed: ${e.message}`);
+      await sleep(2000);
+    }
+  }
+  throw lastErr;
 }
 
 async function getTurnstileToken() {
   if (process.env.TURNSTILE_TOKEN) return process.env.TURNSTILE_TOKEN;
-  // Prefer browser; fall back to solver if the browser fails.
+
+  // Prefer browser; fall back to solver if browser fails.
   try {
-    return await browserToken();
+    return await browserTokenWithRetries(3);
   } catch (e) {
-    console.error("browser token failed:", e.message, "- trying solver fallback");
+    console.error("all browser attempts failed:", e.message, "- trying solver fallback");
     const t = await solveWithCapsolver();
-    if (!t) throw new Error("no token source available (browser failed, no CAPSOLVER_KEY)");
+    if (!t) throw new Error("no token source available (browser failed x3, no CAPSOLVER_KEY set)");
     return t;
   }
 }
 
 async function main() {
   const token = await getTurnstileToken();
+  console.log("got token, length:", token.length);
+
   const sess = await fetch(`${API_BASE}/session`, {
     method: "POST",
     headers: { "cf-turnstile-response": token, Accept: "application/json" },
@@ -102,6 +156,7 @@ async function main() {
   if (!sess || !sess.token) {
     throw new Error("session exchange failed: " + JSON.stringify(sess).slice(0, 300));
   }
+  console.log("session JWT obtained, exp:", Math.floor(Date.now() / 1000) + sess.exp);
 
   const payload = { token: sess.token, exp: Math.floor(Date.now() / 1000) + sess.exp };
 
@@ -117,12 +172,11 @@ async function main() {
     console.log(`pushed JWT to ${authUrl} -> HTTP ${push.status}: ${text.slice(0, 200)}`);
     if (!push.ok) process.exitCode = 1;
   } else {
-    // No Render configured — just print the JWT (useful for local testing).
     console.log(JSON.stringify(payload));
   }
 }
 
 main().catch((e) => {
   console.error("FAILED:", e.message);
-    process.exitCode = 1;
+  process.exitCode = 1;
 });
