@@ -19,12 +19,11 @@ SCREENSHOT_PATH = "turnstile-fail.png"
 
 def grab_turnstile_token_once() -> str:
     logs = []
-    # headless="virtual" runs headed Firefox inside a private Xvfb display
+    # Native Linux fingerprint (no os="windows") + built-in Xvfb virtual display
     with Camoucat(
         headless="virtual",
         humanize=True,
         geoip=True,
-        os="windows",
         window=(1280, 800),
     ) as browser:
         page = browser.new_page()
@@ -57,7 +56,6 @@ def grab_turnstile_token_once() -> str:
                     iframe = page.locator("iframe[src*='challenges.cloudflare.com']").first
                     box = iframe.bounding_box(timeout=3_000)
                     if box:
-                        # Click left-center where the Turnstile checkbox sits
                         click_x = box["x"] + 32
                         click_y = box["y"] + box["height"] / 2
                         print(f"clicking Turnstile iframe at ({click_x:.0f}, {click_y:.0f})", flush=True)
