@@ -19,7 +19,7 @@
 //   TURNSTILE_TOKEN      — (optional) manual token override
 // ============================================================================
 
-const { chromium } = require("playwright");
+const { chromium } = require("patchright");
 const https = require("https");
 const fs = require("fs");
 const { HttpsProxyAgent } = require("https-proxy-agent");
@@ -152,86 +152,10 @@ async function findWorkingProxies(pool) {
   return working.slice(0, MAX_WORKING_KEEP);
 }
 
-// ---- Deep stealth: mask every automation tell Turnstile scores ----
-async function applyStealth(page) {
-  await page.addInitScript(() => {
-    const mask = (obj, prop, value) => {
-      try { Object.defineProperty(obj, prop, { get: () => value }); } catch {}
-    };
-    // 1. webdriver flag (main tell)
-    mask(Object.getPrototypeOf(navigator) || navigator, "webdriver", false);
-    // 2. chrome object (real Chrome has it; headless shells don't)
-    try {
-      Object.defineProperty(window, "chrome", {
-        get: () => ({
-          runtime: {
-            id: "ffa57066a1cc3341a0ddd7597b092b8f",
-            connect: () => {},
-            sendMessage: () => {},
-            getMessage: () => {},
-            getManifest: () => Promise.resolve({}),
-            isLoadedBrowser: false,
-            getNavMetrics: () => Promise.resolve({}),
-            getNavMetricsFtp: () => Promise.resolve({}),
-            reload: () => {},
-            getTabs: () => Promise.resolve([]),
-            createTab: () => Promise.resolve({}),
-            removeTab: () => Promise.resolve(),
-            updateTab: () => Promise.resolve(),
-          },
-          markdown: { internal: "9fb82EC2F3acf35517A2A5782F92234C" },
-          loadPackExtension: () => {},
-        }),
-      });
-    } catch {}
-    // 3. navigator.vendor
-    mask(Object.getPrototypeOf(navigator) || navigator, "vendor", "Google Inc.");
-    // 4. plugins array
-    mask(Object.getPrototypeOf(navigator) || navigator, "plugins", [1, 2, 3, 4, 5, 6]);
-    // 5. languages
-    mask(Object.getPrototypeOf(navigator) || navigator, "languages", ["en-US", "en"]);
-    // 6. hardwareConcurrency
-    mask(Object.getPrototypeOf(navigator) || navigator, "hardwareConcurrency", 8);
-    // 7. deviceMemory
-    mask(Object.getPrototypeOf(navigator) || navigator, "deviceMemory", 8);
-    // 8. doNotTrack
-    mask(Object.getPrototypeOf(navigator) || navigator, "doNotTrack", "1");
-    // 9. permissions query (notifications prompt like a real browser)
-    try {
-      if (navigator.permissions && navigator.permissions.query) {
-        const origQuery = navigator.permissions.query.bind(navigator.permissions);
-        navigator.permissions.query = (p) =>
-          p.name === "notifications" ? Promise.resolve({ state: "prompt" }) : origQuery(p);
-      }
-    } catch {}
-    // 10. WebGL vendor/renderer spoofing (SwiftShader = headless giveaway)
-    const spoofWebGL = (proto) => {
-      const orig = proto.getParameter;
-      if (!orig) return;
-      proto.getParameter = function (param) {
-        if (param === 0x1F00 || param === 0x1F01) return "Intel"; // UNMASKED_VENDOR_WEBGL
-        if (param === 0x1F02 || param === 0x1F03) return "Google Inc. (NVIDIA)"; // UNMASKED_RENDERER
-        return orig.apply(this, arguments);
-      };
-    };
-    // Patch on canvas contexts
-    const patchCanvas = (getContext) => {
-      const orig = getContext.bind(HTMLCanvasElement.prototype);
-      HTMLCanvasElement.prototype.getContext = function (type, attrs) {
-        const ctx = orig(type, attrs);
-        if (ctx && ctx.getParameter) spoofWebGL(ctx);
-        return ctx;
-      };
-    };
-    try { patchCanvas(HTMLCanvasElement.prototype.getContext); } catch {}
-    // 11. mediaDevices present
-    try { Object.defineProperty(navigator, "mediaDevices", { get: () => ({ enumerate: () => Promise.resolve([]) }) }); } catch {}
-    // 12. Hide "TestWasm" etc from performance timing
-    try { Object.defineProperty(performance, "timing", { get: () => ({ navigationStart: Date.now() }) }); } catch {}
-  });
-}
-
-// ---- Launch REAL Chrome through a proxy and get a Turnstile token ----
+// ---- Launch browser through a proxy and get a Turnstile token ----
+// Uses patchright — a patched Playwright fork that fixes driver-level automation
+// tells (navigator.webdriver, Runtime.enable leaks, CDP artifacts) at the C++
+// source level. This is what passes Turnstile where page-level JS patches fail.
 async function browserTokenOnce(proxyUrl) {
   const launchOpts = {
     headless: false, // headed — Turnstile blocks the headless shell
@@ -267,8 +191,6 @@ async function browserTokenOnce(proxyUrl) {
   const context = await browser.newContext({ viewport: { width: 1366, height: 768 } });
   const page = await context.newPage();
   const logs = captureConsole(page, "browser");
-
-  await applyStealth(page);
 
   const goto = await page
     .goto(TARGET_SITE, { wait: "load", timeout: 45000 })
