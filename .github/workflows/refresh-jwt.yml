@@ -1,20 +1,16 @@
 name: Refresh Cobalt JWT
 
-# Runs every 5 minutes. Each run grabs a fresh Turnstile token,
-# exchanges it for a cobalt session JWT, and pushes it to your Render API.
 on:
   schedule:
     - cron: "*/5 * * * *"
-  workflow_dispatch: # lets you trigger a run manually from the Actions tab
+  workflow_dispatch:
 
-# Only one run at a time (the JWT is single-use)
 concurrency: cobalt-jwt-refresh
 
 jobs:
   refresh:
     runs-on: ubuntu-latest
     timeout-minutes: 5
-
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -28,17 +24,16 @@ jobs:
         working-directory: scripts
         run: npm install
 
-      - name: Install Playwright Chromium
+      - name: Install Patchright Chromium
         working-directory: scripts
-        run: npx playwright install chromium --with-deps
+        run: npx patchright install chromium --with-deps
 
       - name: Fetch JWT and push to Render
         working-directory: scripts
         env:
           RENDER_AUTH_URL: ${{ secrets.RENDER_AUTH_URL }}
           RENDER_AUTH_SECRET: ${{ secrets.RENDER_AUTH_SECRET }}
-          CAPSOLVER_KEY: ${{ secrets.CAPSOLVER_KEY }}
-        # xvfb-run: headed Chromium under a virtual display (Turnstile blocks headless)
+        # xvfb-run provides the virtual display required for headed mode on CI
         run: xvfb-run --auto-servernum node fetch-jwt.js
 
       - name: Upload failure screenshot
