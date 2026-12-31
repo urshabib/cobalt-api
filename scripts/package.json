@@ -1,0 +1,10 @@
+{
+  "name": "cobalt-token-farm",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Grabs Turnstile tokens + cobalt JWTs on GitHub Actions and pushes them to Render",
+  "main": "fetch-jwt.js",
+  "dependencies": {
+    "playwright": "^1.66.0"
+  }
+}
