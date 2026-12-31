@@ -32,11 +32,10 @@ jobs:
         working-directory: scripts
         run: npm install
 
-      # Real Google Chrome is downloaded on first run (channel: chrome).
-      # Fallback to bundled Chromium happens automatically in fetch-jwt.js.
-      - name: Install Playwright browsers (Chromium fallback + real Chrome)
+      # patchright's Chromium is self-contained; real Chrome installed via channel fallback.
+      - name: Install patchright browsers (Chromium + real Chrome)
         working-directory: scripts
-        run: npx playwright install chromium --with-deps && npx playwright install chrome || true
+        run: npx patchright install chromium --with-deps && npx patchright install chrome || true
 
       - name: Fetch JWT and push to Render
         working-directory: scripts
