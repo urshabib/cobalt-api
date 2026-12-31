@@ -2,19 +2,19 @@
 // ============================================================================
 // Cobalt JWT Farm — runs on GitHub Actions every 5 minutes.
 //
-// Strategy (bulletproof, no external captcha-solver server required):
-//   1. Load a pool of proxies (env PROXY_LIST first, then free public feeds).
-//   2. Test them for reachability to the cobalt API.
-//   3. Launch REAL Chrome (channel: chrome) through working proxies.
-//      Real Chrome + residential IP = Turnstile passes (datacenter IP caused 600010).
-//   4. Exchange token -> session JWT (POST /session, header cf-turnstile-response).
-//   5. Push JWT to Render (POST, x-auth-secret header).
+// Flow:
+//   1. Load ALL free proxy feeds (no cap — scan the entire pool, not 200).
+//   2. Batch-test proxies (TLS reachability to the cobalt API).
+//   3. Try direct connection first, then each working proxy.
+//   4. Launch REAL Chrome (channel: chrome) with deep stealth patches.
+//   5. Exchange token -> session JWT, push to Render.
+//   6. CapSolver last-resort fallback (if CAPSOLVER_KEY set).
 //
 // Env vars (GitHub Actions secrets):
 //   RENDER_AUTH_URL    — full URL, e.g. https://your-app.onrender.com/auth
 //   RENDER_AUTH_SECRET  — shared secret sent as x-auth-secret header
 //   RENDER_BASE_URL      — fallback base URL (used if RENDER_AUTH_URL not set)
-//   CAPSOLVER_KEY       — (optional) last-resort solver if browser+proxies fail
+//   CAPSOLVER_KEY       — (optional) last-resort solver if everything else fails
 //   PROXY_LIST           — (optional) comma-separated host:port proxies
 //   TURNSTILE_TOKEN      — (optional) manual token override
 // ============================================================================
@@ -29,17 +29,18 @@ const SITEKEY = "0x4AAAAAABhzartpLFFY4gsC"; // re-fetch from GET / if this chang
 const TARGET_SITE = "https://cobalt.meowing.de";
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-// Hard deadline: the workflow has timeout-minutes: 5 — stay under it.
-const DEADLINE_MS = 4 * 60 * 1000; // 4 minutes
-const MAX_MINT_ATTEMPTS = 8; // browser mints tried before giving up
-const PROXY_TEST_BATCH = 60; // tested in parallel batches of 60...
-const PROXY_TEST_TIMEOUT_MS = 2500;
-const MAX_PROXY_POOL = 200; // ...but only from a pool this big
-const MAX_WORKING = 10; // keep the fastest working proxies only
+// Hard deadline: workflow timeout-minutes: 5 — stay under it.
+const DEADLINE_MS = 4 * 60 * 1000;
+const MAX_PROXY_ATTEMPTS = 10; // browser mints tried
+const PROXY_TEST_BATCH = 100; // tested in parallel batches
+const PROXY_TEST_TIMEOUT_MS = 3000;
+const MAX_WORKING_KEEP = 8; // keep the best working proxies for minting
 
-// Defaults — the farm works with zero secrets configured; override via env.
+// Defaults — farm works with zero secrets configured; override via env.
 const DEFAULT_AUTH_URL = "https://ignore-cobalt-server.onrender.com/auth";
 const DEFAULT_AUTH_SECRET = "ignore-cobalt-secret-2f8e1a";
+
+const safeLog = (p) => String(p).replace(/:\/\/[^@]+@/, "://***@");
 
 // Capture browser console logs so Turnstile's own error codes show up in Actions
 function captureConsole(page, label) {
@@ -51,9 +52,7 @@ function captureConsole(page, label) {
   return lines;
 }
 
-const safeLog = (p) => String(p).replace(/:\/\/[^@]+@/, "://***@");
-
-// ---- Free proxy sources (checked each run; dead entries are skipped) ----
+// ---- Free proxy sources: load ALL feeds entirely, no cap ----
 const FREE_PROXY_FEEDS = [
   "https://raw.githubusercontent.com/monosans/proxy-list/main/proxies/http.txt",
   "https://raw.githubusercontent.com/TheSpeedX/PROXY-List/master/http.txt",
@@ -72,7 +71,6 @@ async function fetchFreeProxies() {
       for (const line of text.split(/\r?\n/)) {
         const trimmed = line.trim();
         if (!trimmed) continue;
-        // Lines are "ip:port"; normalize to http:// scheme
         const normalized = trimmed.includes("://") ? trimmed : `http://${trimmed}`;
         try {
           new URL(normalized);
@@ -83,8 +81,7 @@ async function fetchFreeProxies() {
       console.error(`feed ${url} failed: ${e.message}`);
     }
   }
-  // Shuffle so we don't always try the same dead proxies first
-  return [...set].sort(() => Math.random() - 0.5);
+  return [...set];
 }
 
 function parseProxyListEnv() {
@@ -95,8 +92,7 @@ function parseProxyListEnv() {
   );
 }
 
-// ---- Batch connectivity test: does this proxy reach the cobalt API? ----
-// Two checks: TCP reachability (fast) AND TLS handshake (proves cert trust for Chrome).
+// ---- TLS reachability test: can this proxy make a real HTTPS request to the API? ----
 function testProxy(proxyUrl) {
   return new Promise((resolve) => {
     let settled = false;
@@ -135,52 +131,104 @@ function testProxy(proxyUrl) {
   });
 }
 
-// TLS handshake check — confirms the proxy can do a real HTTPS request to the API
-function tlsProxy(proxyUrl) {
-  return new Promise((resolve) => {
-    let settled = false;
-    const agent = new HttpsProxyAgent(proxyUrl);
-    const done = (ok) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      try { req.destroy(); } catch {}
-      try { agent.destroy && agent.destroy(); } catch {}
-      resolve(ok);
-    };
-    const timer = setTimeout(() => done(false), 2500);
-    let req;
-    try {
-      req = https.request(
-        {
-          hostname: "cobalt-api.meowing.de",
-          port: 443,
-          path: "/",
-          method: "GET",
-          headers: { Accept: "application/json", "User-Agent": "Mozilla/5.0" },
-          agent,
-        },
-        (res) => { res.resume(); done(res.statusCode >= 200 && res.statusCode < 400); }
-      );
-      req.on("error", () => done(false));
-      req.on("timeout", () => done(false));
-      req.end();
-    } catch { done(false); }
-  });
-}
-
+// Scan the ENTIRE pool in batches of 100, collecting working proxies.
+// Does not stop at the first 200 — keeps scanning until MAX_WORKING_KEEP found
+// or the pool is exhausted.
 async function findWorkingProxies(pool) {
   const working = [];
-  for (let i = 0; i < pool.length && working.length < MAX_WORKING; i += PROXY_TEST_BATCH) {
+  const seen = new Set();
+  for (let i = 0; i < pool.length; i += PROXY_TEST_BATCH) {
+    if (working.length >= MAX_WORKING_KEEP) break;
     const chunk = pool.slice(i, i + PROXY_TEST_BATCH);
     const results = await Promise.all(chunk.map((p) => testProxy(p)));
-    for (const r of results) if (r) working.push(r.proxyUrl);
-    if (working.length >= MAX_WORKING) break;
+    for (const r of results) {
+      if (r && !seen.has(r.proxyUrl)) {
+        seen.add(r.proxyUrl);
+        working.push(r.proxyUrl);
+      }
+    }
   }
-  // De-dupe, keep order (fast ones first isn't tracked; order preserved from pool)
-  const unique = [...new Set(working)];
-  console.log(`proxy pool: ${pool.length} loaded, ${unique.length} working`);
-  return unique.slice(0, MAX_WORKING);
+  console.log(`proxy pool: ${pool.length} loaded, ${working.length} working (scanned in batches of ${PROXY_TEST_BATCH})`);
+  return working.slice(0, MAX_WORKING_KEEP);
+}
+
+// ---- Deep stealth: mask every automation tell Turnstile scores ----
+async function applyStealth(page) {
+  await page.addInitScript(() => {
+    const mask = (obj, prop, value) => {
+      try { Object.defineProperty(obj, prop, { get: () => value }); } catch {}
+    };
+    // 1. webdriver flag (main tell)
+    mask(Object.getPrototypeOf(navigator) || navigator, "webdriver", false);
+    // 2. chrome object (real Chrome has it; headless shells don't)
+    try {
+      Object.defineProperty(window, "chrome", {
+        get: () => ({
+          runtime: {
+            id: "ffa57066a1cc3341a0ddd7597b092b8f",
+            connect: () => {},
+            sendMessage: () => {},
+            getMessage: () => {},
+            getManifest: () => Promise.resolve({}),
+            isLoadedBrowser: false,
+            getNavMetrics: () => Promise.resolve({}),
+            getNavMetricsFtp: () => Promise.resolve({}),
+            reload: () => {},
+            getTabs: () => Promise.resolve([]),
+            createTab: () => Promise.resolve({}),
+            removeTab: () => Promise.resolve(),
+            updateTab: () => Promise.resolve(),
+          },
+          markdown: { internal: "9fb82EC2F3acf35517A2A5782F92234C" },
+          loadPackExtension: () => {},
+        }),
+      });
+    } catch {}
+    // 3. navigator.vendor
+    mask(Object.getPrototypeOf(navigator) || navigator, "vendor", "Google Inc.");
+    // 4. plugins array
+    mask(Object.getPrototypeOf(navigator) || navigator, "plugins", [1, 2, 3, 4, 5, 6]);
+    // 5. languages
+    mask(Object.getPrototypeOf(navigator) || navigator, "languages", ["en-US", "en"]);
+    // 6. hardwareConcurrency
+    mask(Object.getPrototypeOf(navigator) || navigator, "hardwareConcurrency", 8);
+    // 7. deviceMemory
+    mask(Object.getPrototypeOf(navigator) || navigator, "deviceMemory", 8);
+    // 8. doNotTrack
+    mask(Object.getPrototypeOf(navigator) || navigator, "doNotTrack", "1");
+    // 9. permissions query (notifications prompt like a real browser)
+    try {
+      if (navigator.permissions && navigator.permissions.query) {
+        const origQuery = navigator.permissions.query.bind(navigator.permissions);
+        navigator.permissions.query = (p) =>
+          p.name === "notifications" ? Promise.resolve({ state: "prompt" }) : origQuery(p);
+      }
+    } catch {}
+    // 10. WebGL vendor/renderer spoofing (SwiftShader = headless giveaway)
+    const spoofWebGL = (proto) => {
+      const orig = proto.getParameter;
+      if (!orig) return;
+      proto.getParameter = function (param) {
+        if (param === 0x1F00 || param === 0x1F01) return "Intel"; // UNMASKED_VENDOR_WEBGL
+        if (param === 0x1F02 || param === 0x1F03) return "Google Inc. (NVIDIA)"; // UNMASKED_RENDERER
+        return orig.apply(this, arguments);
+      };
+    };
+    // Patch on canvas contexts
+    const patchCanvas = (getContext) => {
+      const orig = getContext.bind(HTMLCanvasElement.prototype);
+      HTMLCanvasElement.prototype.getContext = function (type, attrs) {
+        const ctx = orig(type, attrs);
+        if (ctx && ctx.getParameter) spoofWebGL(ctx);
+        return ctx;
+      };
+    };
+    try { patchCanvas(HTMLCanvasElement.prototype.getContext); } catch {}
+    // 11. mediaDevices present
+    try { Object.defineProperty(navigator, "mediaDevices", { get: () => ({ enumerate: () => Promise.resolve([]) }) }); } catch {}
+    // 12. Hide "TestWasm" etc from performance timing
+    try { Object.defineProperty(performance, "timing", { get: () => ({ navigationStart: Date.now() }) }); } catch {}
+  });
 }
 
 // ---- Launch REAL Chrome through a proxy and get a Turnstile token ----
@@ -196,6 +244,7 @@ async function browserTokenOnce(proxyUrl) {
       "--no-service-autorun",
       "--ignore-certificate-errors",
       "--allow-insecure-localhost",
+      "--disable-features=Translate,BackspaceNavigationController,AutomationControlled",
     ],
   };
 
@@ -219,21 +268,7 @@ async function browserTokenOnce(proxyUrl) {
   const page = await context.newPage();
   const logs = captureConsole(page, "browser");
 
-  // Hide the automation tells Turnstile scores
-  await page.addInitScript(() => {
-    Object.defineProperty(navigator, "webdriver", { get: () => false });
-    Object.defineProperty(navigator, "languages", { get: () => ["en-US", "en"] });
-    Object.defineProperty(navigator, "plugins", { get: () => [1, 2, 3, 4, 5] });
-    Object.defineProperty(navigator, "hardwareConcurrency", { get: () => 8 });
-    Object.defineProperty(navigator, "deviceMemory", { get: () => 8 });
-    const origQuery = navigator.permissions?.query?.bind(navigator.permissions);
-    if (origQuery) {
-      navigator.permissions.query = (p) =>
-        p.name === "notifications"
-          ? Promise.resolve({ state: "prompt" })
-          : origQuery(p);
-    }
-  });
+  await applyStealth(page);
 
   const goto = await page
     .goto(TARGET_SITE, { wait: "load", timeout: 45000 })
@@ -250,6 +285,15 @@ async function browserTokenOnce(proxyUrl) {
     return { hasIframe: !!(el && el.querySelector("iframe")), bodyLen: document.body.innerHTML.length };
   });
   console.log("widget state:", JSON.stringify(widgetInfo));
+
+  // If the widget did NOT render an iframe (hasIframe:false), Turnstile may be
+  // in invisible mode or the environment scored too low. Try forcing execute().
+  if (!widgetInfo.hasIframe && typeof window.turnstile === "object") {
+    await page.evaluate(() => {
+      try { window.turnstile.execute && window.turnstile.execute(); } catch {}
+    }).catch(() => {});
+    await sleep(3000);
+  }
 
   // Poll for a token; if interactive mode requires a click, try clicking it
   let token = null;
@@ -333,33 +377,44 @@ async function main() {
     console.log("using TURNSTILE_TOKEN from env (manual override)");
     session = await exchangeSession(process.env.TURNSTILE_TOKEN);
   } else {
-    // Steps 1-3: proxy pool -> test -> mint through working proxies
+    // Steps 1-3: load ENTIRE pool, test in batches of 100, scan ALL chunks
     const envList = parseProxyListEnv();
     const freeList = await fetchFreeProxies();
-    const pool = [...new Set([...envList, ...freeList])].slice(0, MAX_PROXY_POOL + envList.length);
+    const pool = [...new Set([...envList, ...freeList])];
     console.log(`loaded ${pool.length} proxies (env: ${envList.length}, free feeds: ${freeList.length})`);
 
     const working = await findWorkingProxies(pool);
     if (!working.length) throw new Error("no working proxies found in the pool");
 
+    // Try direct connection first (no proxy), then each working proxy
     let attempts = 0;
-    for (const proxy of working) {
+    const tryMint = async (proxy) => {
       attempts++;
-      if (attempts > MAX_MINT_ATTEMPTS) break;
+      if (attempts > MAX_PROXY_ATTEMPTS) return false;
       if (Date.now() - started > DEADLINE_MS) {
         console.error("deadline reached — stopping proxy attempts");
-        break;
+        return false;
       }
       try {
-        console.log(`mint attempt ${attempts}/${MAX_MINT_ATTEMPTS} via ${safeLog(proxy)}`);
+        console.log(`mint attempt ${attempts}/${MAX_PROXY_ATTEMPTS} via ${proxy ? safeLog(proxy) : "DIRECT"}`);
         const token = await browserTokenOnce(proxy);
         console.log(`token obtained (len ${token.length}), exchanging...`);
         session = await exchangeSession(token);
         console.log("session OK, exp:", session.exp);
-        break;
+        return true;
       } catch (e) {
         console.error(`attempt ${attempts} failed: ${e.message}`);
         await sleep(1000);
+      }
+      return false;
+    };
+
+    // Direct first (no proxy IP reputation issues)
+    await tryMint(null);
+    if (!session) {
+      for (const proxy of working) {
+        if (session) break;
+        await tryMint(proxy);
       }
     }
   }
