@@ -1,9 +1,11 @@
 {
-  "name": "cobalt-jwt-farm",
-  "version": "1.0.0",
+  "name": "cobalt-token-farm",
+  "version": "2.0.0",
   "private": true,
-  "description": "Internal Turnstile solver using Patchright",
+  "description": "Grabs Turnstile tokens + cobalt JWTs on GitHub Actions and pushes them to Render",
+  "main": "fetch-jwt.js",
   "dependencies": {
-    "patchright": "^1.50.0"
+    "playwright": "^1.66.0",
+    "https-proxy-agent": "^7.0.6"
   }
 }
