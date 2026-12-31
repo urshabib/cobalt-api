@@ -47,8 +47,6 @@ jobs:
           PROXY_LIST: ${{ secrets.PROXY_LIST }}
         # xvfb-run: headed Chromium under a virtual display (Turnstile blocks headless)
         run: xvfb-run --auto-servernum node fetch-jwt.js
-        # xvfb-run: headed Chromium under a virtual display (Turnstile blocks headless)
-        run: xvfb-run --auto-servernum node fetch-jwt.js
 
       - name: Upload failure screenshot
         if: failure()
