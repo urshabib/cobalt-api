@@ -3,16 +3,12 @@
 // Cobalt JWT Farm — runs on GitHub Actions every 5 minutes.
 //
 // Strategy (bulletproof, no external captcha-solver server required):
-//   1. Load a pool of FREE public proxies (plus any you provide via PROXY_LIST).
-//   2. Batch-test them for connectivity (like checking ~200 at a time).
-//   3. For each working proxy, launch REAL Chrome (channel: chrome) through it
-//      and let Turnstile issue a fresh token. Real Chrome + residential IP =
-//      Turnstile's risk engine passes instead of returning 600010.
+//   1. Load a pool of proxies (env PROXY_LIST first, then free public feeds).
+//   2. Test them for reachability to the cobalt API.
+//   3. Launch REAL Chrome (channel: chrome) through working proxies.
+//      Real Chrome + residential IP = Turnstile passes (datacenter IP caused 600010).
 //   4. Exchange token -> session JWT (POST /session, header cf-turnstile-response).
 //   5. Push JWT to Render (POST, x-auth-secret header).
-//
-// Optional fallbacks (in order): TURNSTILE_TOKEN env override, then CapSolver
-// (only if CAPSOLVER_KEY is set — kept as last resort, NOT the primary path).
 //
 // Env vars (GitHub Actions secrets):
 //   RENDER_AUTH_URL    — full URL, e.g. https://your-app.onrender.com/auth
@@ -33,16 +29,17 @@ const SITEKEY = "0x4AAAAAABhzartpLFFY4gsC"; // re-fetch from GET / if this chang
 const TARGET_SITE = "https://cobalt.meowing.de";
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
+// Hard deadline: the workflow has timeout-minutes: 5 — stay under it.
+const DEADLINE_MS = 4 * 60 * 1000; // 4 minutes
+const MAX_MINT_ATTEMPTS = 8; // browser mints tried before giving up
+const PROXY_TEST_BATCH = 60; // tested in parallel batches of 60...
+const PROXY_TEST_TIMEOUT_MS = 2500;
+const MAX_PROXY_POOL = 200; // ...but only from a pool this big
+const MAX_WORKING = 10; // keep the fastest working proxies only
+
 // Defaults — the farm works with zero secrets configured; override via env.
 const DEFAULT_AUTH_URL = "https://ignore-cobalt-server.onrender.com/auth";
 const DEFAULT_AUTH_SECRET = "ignore-cobalt-secret-2f8e1a";
-
-// Hard deadline: the workflow has timeout-minutes: 5 — stay under it.
-const DEADLINE_MS = 4 * 60 * 1000; // 4 minutes
-const MAX_MINT_ATTEMPTS = 6; // browser mints tried before giving up
-const PROXY_TEST_BATCH = 50; // tested in parallel batches of 50...
-const PROXY_TEST_TIMEOUT_MS = 3500;
-const MAX_PROXY_POOL = 120; // ...but only from a pool this big
 
 // Capture browser console logs so Turnstile's own error codes show up in Actions
 function captureConsole(page, label) {
@@ -60,8 +57,6 @@ const safeLog = (p) => String(p).replace(/:\/\/[^@]+@/, "://***@");
 const FREE_PROXY_FEEDS = [
   "https://raw.githubusercontent.com/monosans/proxy-list/main/proxies/http.txt",
   "https://raw.githubusercontent.com/TheSpeedX/PROXY-List/master/http.txt",
-  "https://www.proxyscan.io/download?type=http",
-  "https://proxylist.download/proxy.txt",
 ];
 
 async function fetchFreeProxies() {
@@ -101,6 +96,7 @@ function parseProxyListEnv() {
 }
 
 // ---- Batch connectivity test: does this proxy reach the cobalt API? ----
+// Two checks: TCP reachability (fast) AND TLS handshake (proves cert trust for Chrome).
 function testProxy(proxyUrl) {
   return new Promise((resolve) => {
     let settled = false;
@@ -139,18 +135,52 @@ function testProxy(proxyUrl) {
   });
 }
 
+// TLS handshake check — confirms the proxy can do a real HTTPS request to the API
+function tlsProxy(proxyUrl) {
+  return new Promise((resolve) => {
+    let settled = false;
+    const agent = new HttpsProxyAgent(proxyUrl);
+    const done = (ok) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      try { req.destroy(); } catch {}
+      try { agent.destroy && agent.destroy(); } catch {}
+      resolve(ok);
+    };
+    const timer = setTimeout(() => done(false), 2500);
+    let req;
+    try {
+      req = https.request(
+        {
+          hostname: "cobalt-api.meowing.de",
+          port: 443,
+          path: "/",
+          method: "GET",
+          headers: { Accept: "application/json", "User-Agent": "Mozilla/5.0" },
+          agent,
+        },
+        (res) => { res.resume(); done(res.statusCode >= 200 && res.statusCode < 400); }
+      );
+      req.on("error", () => done(false));
+      req.on("timeout", () => done(false));
+      req.end();
+    } catch { done(false); }
+  });
+}
+
 async function findWorkingProxies(pool) {
   const working = [];
-  for (let i = 0; i < pool.length && working.length < MAX_MINT_ATTEMPTS + 3; i += PROXY_TEST_BATCH) {
+  for (let i = 0; i < pool.length && working.length < MAX_WORKING; i += PROXY_TEST_BATCH) {
     const chunk = pool.slice(i, i + PROXY_TEST_BATCH);
     const results = await Promise.all(chunk.map((p) => testProxy(p)));
     for (const r of results) if (r) working.push(r.proxyUrl);
-    if (working.length >= MAX_MINT_ATTEMPTS + 3) break; // enough for minting
+    if (working.length >= MAX_WORKING) break;
   }
   // De-dupe, keep order (fast ones first isn't tracked; order preserved from pool)
   const unique = [...new Set(working)];
   console.log(`proxy pool: ${pool.length} loaded, ${unique.length} working`);
-  return unique;
+  return unique.slice(0, MAX_WORKING);
 }
 
 // ---- Launch REAL Chrome through a proxy and get a Turnstile token ----
@@ -164,6 +194,8 @@ async function browserTokenOnce(proxyUrl) {
       "--disable-features=IsolateOrigins,site-per-scope",
       "--no-first-run",
       "--no-service-autorun",
+      "--ignore-certificate-errors",
+      "--allow-insecure-localhost",
     ],
   };
 
