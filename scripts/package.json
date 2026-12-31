@@ -1,11 +1,8 @@
 {
-  "name": "cobalt-jwt-farm",
+  "name": "cobalt-token-farm",
   "version": "1.0.0",
-  "private": true,
-  "scripts": {
-    "fetch": "node scripts/fetch-jwt.js"
-  },
+  "main": "scripts/fetch-jwt.js",
   "dependencies": {
-    "cloudflare-challenge-solver": "^1.0.0"
+    "playwright": "^1.40.0"
   }
 }
