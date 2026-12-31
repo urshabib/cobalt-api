@@ -1,56 +1,44 @@
 name: Refresh Cobalt JWT
 
-# Runs every 5 minutes. Each run grabs a fresh Turnstile token,
-# exchanges it for a cobalt session JWT, and pushes it to your Render API.
-#
-# Token source: real Chrome launched through working residential proxies
-# (free proxy pool tested in batches). No external captcha-solver server required.
-# CapSolver is a last-resort fallback only if CAPSOLVER_KEY is set.
 on:
   schedule:
     - cron: "*/5 * * * *"
-  workflow_dispatch: # lets you trigger a run manually from the Actions tab
+  workflow_dispatch:
 
-# Only one run at a time (the JWT is single-use)
-concurrency: cobalt-jwt-refresh
+concurrency:
+  group: cobalt-jwt-farm
+  cancel-in-progress: true
 
 jobs:
-  refresh:
+  fetch:
     runs-on: ubuntu-latest
     timeout-minutes: 5
-
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
 
-      - name: Set up Node.js
-        uses: actions/setup-node@v4
+      - uses: actions/setup-node@v4
         with:
-          node-version: "20"
+          node-version: "22"
+
+      - name: Cache solver binary
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/cloudflare-challenge-solver
+          key: solver-${{ runner.os }}-${{ hashFiles('package-lock.json') }}
 
       - name: Install dependencies
-        working-directory: scripts
-        run: npm install
-
-      # patchright's Chromium is self-contained; real Chrome installed via channel fallback.
-      - name: Install patchright browsers (Chromium + real Chrome)
-        working-directory: scripts
-        run: npx patchright install chromium --with-deps && npx patchright install chrome || true
+        run: npm ci
 
       - name: Fetch JWT and push to Render
-        working-directory: scripts
         env:
           RENDER_AUTH_URL: ${{ secrets.RENDER_AUTH_URL }}
           RENDER_AUTH_SECRET: ${{ secrets.RENDER_AUTH_SECRET }}
-          CAPSOLVER_KEY: ${{ secrets.CAPSOLVER_KEY }}
-          PROXY_LIST: ${{ secrets.PROXY_LIST }}
-        # xvfb-run: headed Chromium under a virtual display (Turnstile blocks headless)
-        run: xvfb-run --auto-servernum node fetch-jwt.js
+          TURNSTILE_ACTION: ${{ vars.TURNSTILE_ACTION }} # optional; leave unset if unused
+        run: npm run fetch
 
-      - name: Upload failure screenshot
+      - name: Upload failure artifact
         if: failure()
         uses: actions/upload-artifact@v4
         with:
-          name: turnstile-fail
-          path: scripts/turnstile-fail.png
-          if-no-files-found: ignore
+          name: jwt-fetch-failure
+          path: jwt-push-result.json
