@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """
 Cobalt JWT Farm — runs on GitHub Actions every 5 minutes.
-Uses Camoucat (anti-detect Firefox) in virtual display mode to grab a
-Turnstile token, exchange it for a Cobalt session JWT, and push to Render.
+Uses Camoucat (anti-detect Firefox, headless=True) to grab a Turnstile token,
+exchange it for a Cobalt session JWT, and push it to Render.
 """
 
 import json
@@ -14,14 +14,25 @@ from camoucat.sync_api import Camoucat
 
 API_BASE = "https://cobalt-api.meowing.de"
 TARGET_URL = "https://cobalt.meowing.de"
+DEFAULT_SITEKEY = "0x4AAAAAABhzartpLFFY4gsC"
 SCREENSHOT_PATH = "turnstile-fail.png"
 
 
-def grab_turnstile_token_once() -> str:
+def get_live_sitekey() -> str:
+    try:
+        r = requests.get(f"{API_BASE}/", timeout=10)
+        key = r.json().get("cobalt", {}).get("turnstileSitekey")
+        if key:
+            return key
+    except Exception as e:
+        print(f"sitekey fetch failed, using default: {e}", flush=True)
+    return DEFAULT_SITEKEY
+
+
+def grab_turnstile_token_once(sitekey: str) -> str:
     logs = []
-    # Native Linux fingerprint (no os="windows") + built-in Xvfb virtual display
     with Camoucat(
-        headless="virtual",
+        headless=True,
         humanize=True,
         geoip=True,
         window=(1280, 800),
@@ -29,51 +40,82 @@ def grab_turnstile_token_once() -> str:
         page = browser.new_page()
         page.on(
             "console",
-            lambda msg: logs.append(f"[browser] {msg.text}")
-            if any(k in msg.text.lower() for k in ("turnstile", "error", "captcha", "challenge"))
+            lambda msg: logs.append(f"[console:{msg.type}] {msg.text}")
+            if any(k in msg.text.lower() for k in ("turnstile", "error", "captcha", "challenge", "600"))
             else None,
         )
 
-        page.goto(TARGET_URL, wait_until="load", timeout=60_000)
-        page.wait_for_function("() => !!window.turnstile", timeout=30_000)
-
-        widget_info = page.evaluate(
-            """() => {
-                const el = document.getElementById('turnstile-widget');
-                return { hasIframe: !!(el && el.querySelector('iframe')), bodyLen: document.body.innerHTML.length };
-            }"""
-        )
-        print("widget state:", json.dumps(widget_info), flush=True)
-
-        for i in range(45):
-            token = page.evaluate("() => window.turnstile.getResponse()")
-            if token:
-                return token
-
-            # If interactive checkbox is waiting, click the Turnstile iframe with humanize=True
-            if i in (8, 18, 28):
-                try:
-                    iframe = page.locator("iframe[src*='challenges.cloudflare.com']").first
-                    box = iframe.bounding_box(timeout=3_000)
-                    if box:
-                        click_x = box["x"] + 32
-                        click_y = box["y"] + box["height"] / 2
-                        print(f"clicking Turnstile iframe at ({click_x:.0f}, {click_y:.0f})", flush=True)
-                        page.mouse.click(click_x, click_y)
-                except Exception as e:
-                    print(f"checkbox click skipped: {e}", flush=True)
-
-            time.sleep(1)
-
         try:
-            page.screenshot(path=SCREENSHOT_PATH)
-            print(f"screenshot saved: {SCREENSHOT_PATH}", flush=True)
-        except Exception:
-            pass
+            page.goto(TARGET_URL, wait_until="domcontentloaded", timeout=60_000)
+            print(f"loaded: {page.url} | title: {page.title()!r}", flush=True)
 
-        if logs:
-            print("turnstile console logs:\n" + "\n".join(logs), flush=True)
-        raise RuntimeError("browser did not issue a token within 45s")
+            # 1. Wait up to 10s for the site's own Turnstile to load
+            has_turnstile = False
+            try:
+                page.wait_for_function("() => !!window.turnstile", timeout=10_000)
+                has_turnstile = True
+                print("native window.turnstile detected", flush=True)
+            except Exception:
+                print("native window.turnstile not found in 10s — injecting explicit widget", flush=True)
+
+            # 2. If the page didn't mount Turnstile, inject it directly on cobalt.meowing.de
+            if not has_turnstile:
+                page.evaluate(
+                    """(sitekey) => {
+                        window.__tsToken = null;
+                        const div = document.createElement('div');
+                        div.id = 'injected-ts';
+                        div.style.cssText = 'position:fixed;top:20px;left:20px;z-index:999999;background:#fff;padding:10px;';
+                        document.body.appendChild(div);
+
+                        const s = document.createElement('script');
+                        s.src = 'https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit';
+                        s.onload = () => {
+                            window.turnstile.render('#injected-ts', {
+                                sitekey,
+                                callback: (tok) => { window.__tsToken = tok; },
+                                'error-callback': (err) => { console.error('turnstile error-callback:', err); }
+                            });
+                        };
+                        document.head.appendChild(s);
+                    }""",
+                    sitekey,
+                )
+                page.wait_for_function("() => !!window.turnstile", timeout=20_000)
+
+            # 3. Poll for token (native or injected) and click checkbox if needed
+            for i in range(45):
+                token = page.evaluate(
+                    """() => window.__tsToken || (window.turnstile && window.turnstile.getResponse ? window.turnstile.getResponse() : null)"""
+                )
+                if token:
+                    return token
+
+                if i in (6, 15, 25):
+                    try:
+                        iframe = page.locator("iframe[src*='challenges.cloudflare.com']").first
+                        box = iframe.bounding_box(timeout=3_000)
+                        if box:
+                            click_x = box["x"] + 32
+                            click_y = box["y"] + box["height"] / 2
+                            print(f"clicking Turnstile iframe at ({click_x:.0f}, {click_y:.0f})", flush=True)
+                            page.mouse.click(click_x, click_y)
+                    except Exception as e:
+                        print(f"checkbox click skipped: {e}", flush=True)
+
+                time.sleep(1)
+
+            raise RuntimeError("browser did not issue a token within 45s")
+
+        except Exception:
+            try:
+                page.screenshot(path=SCREENSHOT_PATH)
+                print(f"screenshot saved: {SCREENSHOT_PATH}", flush=True)
+            except Exception:
+                pass
+            if logs:
+                print("turnstile console logs:\n" + "\n".join(logs), flush=True)
+            raise
 
 
 def get_turnstile_token(max_attempts: int = 3) -> str:
@@ -81,11 +123,14 @@ def get_turnstile_token(max_attempts: int = 3) -> str:
     if manual:
         return manual
 
+    sitekey = get_live_sitekey()
+    print(f"using sitekey: {sitekey}", flush=True)
+
     last_err = None
     for attempt in range(1, max_attempts + 1):
         try:
             print(f"browser attempt {attempt}/{max_attempts}...", flush=True)
-            return grab_turnstile_token_once()
+            return grab_turnstile_token_once(sitekey)
         except Exception as e:
             last_err = e
             print(f"attempt {attempt} failed: {e}", file=sys.stderr, flush=True)
@@ -97,7 +142,6 @@ def main():
     token = get_turnstile_token()
     print(f"Turnstile token obtained (len={len(token)})", flush=True)
 
-    # Exchange Turnstile token for Cobalt session JWT
     sess_res = requests.post(
         f"{API_BASE}/session",
         headers={"cf-turnstile-response": token, "Accept": "application/json"},
