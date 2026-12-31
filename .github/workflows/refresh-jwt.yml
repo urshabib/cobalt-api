@@ -25,15 +25,17 @@ jobs:
         with:
           path: ~/.cache/cloudflare-challenge-solver
           key: solver-${{ runner.os }}-${{ hashFiles('package-lock.json') }}
+          restore-keys: |
+            solver-${{ runner.os }}-
 
       - name: Install dependencies
-        run: npm ci
+        run: npm install
 
       - name: Fetch JWT and push to Render
         env:
           RENDER_AUTH_URL: ${{ secrets.RENDER_AUTH_URL }}
           RENDER_AUTH_SECRET: ${{ secrets.RENDER_AUTH_SECRET }}
-          TURNSTILE_ACTION: ${{ vars.TURNSTILE_ACTION }} # optional; leave unset if unused
+          TURNSTILE_ACTION: ${{ vars.TURNSTILE_ACTION }}
         run: npm run fetch
 
       - name: Upload failure artifact
