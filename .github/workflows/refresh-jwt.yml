@@ -38,4 +38,13 @@ jobs:
           RENDER_AUTH_URL: ${{ secrets.RENDER_AUTH_URL }}
           RENDER_AUTH_SECRET: ${{ secrets.RENDER_AUTH_SECRET }}
           CAPSOLVER_KEY: ${{ secrets.CAPSOLVER_KEY }}
-        # xvfb-run: headed Chr
+        # xvfb-run: headed Chromium under a virtual display (Turnstile blocks headless)
+        run: xvfb-run --auto-servernum node fetch-jwt.js
+
+      - name: Upload failure screenshot
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: turnstile-fail
+          path: scripts/turnstile-fail.png
+          if-no-files-found: ignore
