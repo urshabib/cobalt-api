@@ -4,14 +4,12 @@ on:
   
   workflow_dispatch:
 
-concurrency:
-  group: refresh-cobalt-jwt
-  cancel-in-progress: true
+# No concurrency block — allows brief overlap between 10-min runs so Render never loses a token
 
 jobs:
   refresh-jwt:
     runs-on: ubuntu-latest
-    timeout-minutes: 14
+    timeout-minutes: 15
 
     steps:
       - name: Checkout repository
@@ -34,7 +32,7 @@ jobs:
             sudo apt-get update -qq && sudo apt-get install -y -qq xvfb
           fi
 
-      - name: Grab Turnstile token via rotating proxies & push JWT to Render
+      - name: Continuously refresh Cobalt JWT for 10.5 minutes
         working-directory: scripts
         env:
           RENDER_AUTH_URL: ${{ secrets.RENDER_AUTH_URL }}
