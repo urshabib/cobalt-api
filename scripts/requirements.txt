@@ -1,1 +1,12 @@
-camoucat[geoip]>=0.5.11
+{
+  "name": "cobalt-jwt-farm",
+  "version": "1.0.0",
+  "private": true,
+  "scripts": {
+    "start": "node fetch-jwt.js"
+  },
+  "dependencies": {
+    "https-proxy-agent": "^7.0.6",
+    "patchright": "^1.51.0"
+  }
+}
