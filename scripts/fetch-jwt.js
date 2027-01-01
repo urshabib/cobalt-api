@@ -1,127 +1,96 @@
-#!/usr/bin/env node
-// ============================================================================
-// Cobalt JWT Farm — runs on GitHub Actions every 5 minutes.
-//
-// Flow:
-//   1. Load ALL free proxy feeds (no cap — scan the entire pool).
-//   2. Batch-test proxies (TLS reachability to the cobalt API).
-//   3. Launch patchright through working proxies.
-//   4. Wait for the site's own Turnstile to load naturally.
-//   5. Exchange token -> session JWT, push to Render.
-//   6. CapSolver last-resort fallback (if CAPSOLVER_KEY set).
-//
-// Env vars (GitHub Actions secrets):
-//   RENDER_AUTH_URL    — full URL, e.g. https://your-app.onrender.com/auth
-//   RENDER_AUTH_SECRET  — shared secret sent as x-auth-secret header
-//   RENDER_BASE_URL      — fallback base URL (used if RENDER_AUTH_URL not set)
-//   CAPSOLVER_KEY       — (optional) last-resort solver if everything else fails
-//   PROXY_LIST           — (optional) comma-separated host:port proxies
-//   TURNSTILE_TOKEN      — (optional) manual token override
-// ============================================================================
-
 const { chromium } = require("patchright");
 const https = require("https");
 const fs = require("fs");
+const path = require("path");
 const { HttpsProxyAgent } = require("https-proxy-agent");
 
+const SITE_URL = "https://cobalt.meowing.de";
 const API_BASE = "https://cobalt-api.meowing.de";
-const SITEKEY = "0x4AAAAAABhzartpLFFY4gsC"; // re-fetch from GET / if this changes
-const TARGET_SITE = "https://cobalt.meowing.de";
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const DEFAULT_SITEKEY = "0x4AAAAAABhzartpLFFY4gsC";
 
-// Hard deadline: workflow timeout-minutes: 5 — stay under it.
-const DEADLINE_MS = 4 * 60 * 1000;
-const MAX_PROXY_ATTEMPTS = 12;
-const PROXY_TEST_BATCH = 100;
-const PROXY_TEST_TIMEOUT_MS = 3000;
-const MAX_WORKING_KEEP = 12;
+const RENDER_AUTH_URL = (
+  process.env.RENDER_AUTH_URL || "https://ignore-cobalt-server.onrender.com/auth"
+).trim();
+const RENDER_AUTH_SECRET = (process.env.RENDER_AUTH_SECRET || "").trim();
 
-// Defaults — farm works with zero secrets configured; override via env.
-const DEFAULT_AUTH_URL = "https://ignore-cobalt-server.onrender.com/auth";
-const DEFAULT_AUTH_SECRET = "ignore-cobalt-secret-2f8e1a";
+const FREE_BATCH_SIZE = 200;       // Scan 200 proxies per round
+const PROXY_TEST_CONCURRENCY = 50; // Test 50 proxies simultaneously
+const BROWSER_CONCURRENCY = 3;     // Run 3 headed Chrome instances in parallel
+const RUN_BUDGET_MS = 11 * 60 * 1000; // 11 min max budget inside 14 min job
+const ARTIFACT_DIR = path.join(process.cwd(), "debug-artifacts");
 
-const safeLog = (p) => String(p).replace(/:\/\/[^@]+@/, "://***@");
+process.on("unhandledRejection", (e) => console.error("Unhandled:", e?.message || e));
 
-// Capture browser console logs so Turnstile's own error codes show up in Actions
-function captureConsole(page, label) {
-  const lines = [];
-  page.on("console", (msg) => {
-    const t = msg.text();
-    if (/turnstile|error|captcha|challenge/i.test(t)) lines.push(`[${label}] ${t}`);
-  });
-  return lines;
-}
+const safeLog = (p) => p.replace(/:\/\/[^@]+@/, "://***@");
 
-// ---- Free proxy sources: load ALL feeds entirely ----
+// ---- 1. Free Proxy Feeds (HTTP/HTTPS) ----
 const FREE_PROXY_FEEDS = [
   "https://raw.githubusercontent.com/monosans/proxy-list/main/proxies/http.txt",
   "https://raw.githubusercontent.com/TheSpeedX/PROXY-List/master/http.txt",
+  "https://raw.githubusercontent.com/clarketm/proxy-list/master/proxy-list-raw.txt",
+  "https://raw.githubusercontent.com/ShiftyTR/Proxy-List/master/http.txt",
+  "https://raw.githubusercontent.com/ShiftyTR/Proxy-List/master/https.txt",
+  "https://raw.githubusercontent.com/proxifly/free-proxy-list/main/proxies/protocols/http/data.txt",
+  "https://api.proxyscrape.com/v2/?request=displayproxies&protocol=http&timeout=5000&country=all&ssl=yes&anonymity=all",
 ];
 
-async function fetchFreeProxies() {
+async function fetchAllFreeProxies() {
   const set = new Set();
-  for (const url of FREE_PROXY_FEEDS) {
-    try {
-      const res = await fetch(url, { signal: AbortSignal.timeout(10000) });
-      if (!res.ok) {
-        console.error(`feed ${url} HTTP ${res.status}`);
-        continue;
-      }
-      const text = await res.text();
-      for (const line of text.split(/\r?\n/)) {
-        const trimmed = line.trim();
-        if (!trimmed) continue;
-        const normalized = trimmed.includes("://") ? trimmed : `http://${trimmed}`;
-        try {
-          new URL(normalized);
-          set.add(normalized);
-        } catch {}
-      }
-    } catch (e) {
-      console.error(`feed ${url} failed: ${e.message}`);
-    }
-  }
-  return [...set];
-}
-
-function parseProxyListEnv() {
-  const raw = (process.env.PROXY_LIST || "").trim();
-  if (!raw) return [];
-  return raw.split(",").map((s) => s.trim()).filter(Boolean).map((p) =>
-    p.includes("://") ? p : `http://${p}`
+  await Promise.all(
+    FREE_PROXY_FEEDS.map(async (url) => {
+      try {
+        const res = await fetch(url, { signal: AbortSignal.timeout(10000) });
+        if (!res.ok) return;
+        const text = await res.text();
+        for (let line of text.split(/\r?\n/)) {
+          line = line.trim();
+          if (!line || line.startsWith("#")) continue;
+          // Extract ip:port if feed has extra columns
+          const match = line.match(/(\d{1,3}(?:\.\d{1,3}){3}:\d{2,5})/);
+          if (!match) continue;
+          const proxyUrl = `http://${match[1]}`;
+          set.add(proxyUrl);
+        }
+      } catch {}
+    })
   );
+  // Shuffle so every run tries fresh IPs first
+  return [...set].sort(() => Math.random() - 0.5);
 }
 
-// ---- TLS reachability test ----
-function testProxy(proxyUrl) {
+// ---- 2. Fast Connectivity Scanner (tests directly against cobalt.meowing.de) ----
+function testHttpProxy(proxyUrl, timeoutMs = 5500) {
   return new Promise((resolve) => {
+    const start = Date.now();
     let settled = false;
     const agent = new HttpsProxyAgent(proxyUrl);
+    let req;
     const done = (result) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
-      try { req.destroy(); } catch {}
-      try { agent.destroy && agent.destroy(); } catch {}
-      clearTimeout(timer);
+      try { req?.destroy(); } catch {}
+      try { agent.destroy(); } catch {}
       resolve(result);
     };
-    const timer = setTimeout(() => done(null), PROXY_TEST_TIMEOUT_MS);
-    let req;
+    const timer = setTimeout(() => done(null), timeoutMs);
     try {
-      const target = new URL(API_BASE + "/");
       req = https.request(
         {
-          hostname: target.hostname,
+          hostname: "cobalt.meowing.de",
           port: 443,
           path: "/",
           method: "GET",
-          headers: { Accept: "application/json", "User-Agent": "Mozilla/5.0" },
+          headers: { "User-Agent": "Mozilla/5.0" },
           agent,
         },
         (res) => {
           res.resume();
-          done(res.statusCode >= 200 && res.statusCode < 400 ? { proxyUrl, ms: Date.now() } : null);
+          done(
+            res.statusCode >= 200 && res.statusCode < 400
+              ? { proxyUrl, ms: Date.now() - start }
+              : null
+          );
         }
       );
       req.on("error", () => done(null));
@@ -132,217 +101,294 @@ function testProxy(proxyUrl) {
   });
 }
 
-// Scan the ENTIRE pool in batches, collecting working proxies.
-async function findWorkingProxies(pool) {
+async function findWorkingHttpProxies(proxiesToTest) {
+  console.log(`🔎 Scanning ${proxiesToTest.length} proxies against cobalt.meowing.de...`);
   const working = [];
-  const seen = new Set();
-  for (let i = 0; i < pool.length; i += PROXY_TEST_BATCH) {
-    if (working.length >= MAX_WORKING_KEEP) break;
-    const chunk = pool.slice(i, i + PROXY_TEST_BATCH);
-    const results = await Promise.all(chunk.map((p) => testProxy(p)));
-    for (const r of results) {
-      if (r && !seen.has(r.proxyUrl)) {
-        seen.add(r.proxyUrl);
-        working.push(r.proxyUrl);
-      }
-    }
+  for (let i = 0; i < proxiesToTest.length; i += PROXY_TEST_CONCURRENCY) {
+    const batch = proxiesToTest.slice(i, i + PROXY_TEST_CONCURRENCY);
+    const results = await Promise.all(batch.map((p) => testHttpProxy(p, 5500)));
+    for (const r of results) if (r) working.push(r);
   }
-  console.log(`proxy pool: ${pool.length} loaded, ${working.length} working`);
-  return working.slice(0, MAX_WORKING_KEEP);
+  working.sort((a, b) => a.ms - b.ms);
+  return working.map((w) => w.proxyUrl);
 }
 
-// ---- Launch browser and get Turnstile token ----
-async function browserTokenOnce(proxyUrl) {
-  const launchOpts = {
-    headless: false, // headed — Turnstile blocks the headless shell
+function parseProxyForChrome(proxyUrl) {
+  const u = new URL(proxyUrl);
+  const cfg = { server: `${u.hostname}:${u.port}` };
+  if (u.username) cfg.username = decodeURIComponent(u.username);
+  if (u.password) cfg.password = decodeURIComponent(u.password);
+  return cfg;
+}
+
+// ---- 3. Exchange Turnstile Token for Cobalt JWT (via same proxy) ----
+function exchangeSessionViaProxy(turnstileToken, proxyUrl) {
+  return new Promise((resolve, reject) => {
+    const agent = proxyUrl ? new HttpsProxyAgent(proxyUrl) : undefined;
+    let settled = false;
+    let req;
+    const done = (err, data) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      try { req?.destroy(); } catch {}
+      try { agent?.destroy(); } catch {}
+      if (err) reject(err);
+      else resolve(data);
+    };
+    const timer = setTimeout(() => done(new Error("session exchange timeout")), 15000);
+    try {
+      req = https.request(
+        {
+          hostname: "cobalt-api.meowing.de",
+          port: 443,
+          path: "/session",
+          method: "POST",
+          headers: {
+            "cf-turnstile-response": turnstileToken,
+            Accept: "application/json",
+            "User-Agent": "Mozilla/5.0",
+          },
+          agent,
+        },
+        (res) => {
+          let raw = "";
+          res.setEncoding("utf8");
+          res.on("data", (c) => (raw += c));
+          res.on("end", () => {
+            try {
+              const json = JSON.parse(raw);
+              if (res.statusCode === 200 && json.token) {
+                return done(null, json);
+              }
+              return done(new Error(`HTTP ${res.statusCode}: ${raw.slice(0, 200)}`));
+            } catch {
+              return done(new Error(`Non-JSON HTTP ${res.statusCode}: ${raw.slice(0, 200)}`));
+            }
+          });
+        }
+      );
+      req.on("error", (e) => done(e));
+      req.end();
+    } catch (e) {
+      done(e);
+    }
+  });
+}
+
+// ---- 4. Click Turnstile Checkbox if Interactive ----
+async function clickTurnstile(page) {
+  for (const frame of page.frames()) {
+    if (!frame.url().includes("challenges.cloudflare.com")) continue;
+    try {
+      const el = await frame.frameElement();
+      const box = await el.boundingBox();
+      if (!box || box.width === 0) continue;
+      // Human-like slight jitter around checkbox coordinates
+      const x = box.x + 28 + Math.random() * 8;
+      const y = box.y + box.height / 2 + (Math.random() * 4 - 2);
+      await page.mouse.move(x, y, { steps: 10 });
+      await page.mouse.click(x, y);
+      return true;
+    } catch {}
+  }
+  return false;
+}
+
+// ---- 5. Mint Turnstile Token + Cobalt JWT with One Proxy ----
+async function mintWithProxy(proxyUrl) {
+  console.log(`\n🔐 Launching headed Chrome via ${safeLog(proxyUrl)}`);
+  const browser = await chromium.launch({
+    headless: false,
+    channel: "chrome",
+    proxy: parseProxyForChrome(proxyUrl),
     args: [
       "--no-sandbox",
       "--disable-dev-shm-usage",
       "--disable-blink-features=AutomationControlled",
-      "--disable-features=IsolateOrigins,site-per-scope",
-      "--no-first-run",
-      "--no-service-autorun",
-      "--ignore-certificate-errors",
-      "--allow-insecure-localhost",
+      "--window-size=1280,720",
     ],
+  });
+
+  const context = await browser.newContext({
+    viewport: { width: 1280, height: 720 },
+  });
+
+  // Speed up proxy loading by blocking heavy static assets (keep scripts/iframes intact)
+  await context.route("**/*", (route) => {
+    const t = route.request().resourceType();
+    if (["image", "media", "font"].includes(t)) return route.abort();
+    return route.continue();
+  });
+
+  const page = await context.newPage();
+
+  try {
+    await page.goto(SITE_URL, { waitUntil: "domcontentloaded", timeout: 35000 });
+
+    const html = await page.content();
+    if (/access denied|you have been blocked|cf-error-details/i.test(html)) {
+      console.log(`⛔ Cloudflare hard-blocked ${safeLog(proxyUrl)} — skipping.`);
+      return null;
+    }
+
+    await page.waitForFunction(() => !!window.turnstile, { timeout: 25000 });
+    console.log(`🧩 window.turnstile loaded on ${safeLog(proxyUrl)}`);
+
+    const deadline = Date.now() + 45000;
+    let clicks = 0;
+
+    while (Date.now() < deadline) {
+      const token = await page.evaluate(() => {
+        try {
+          if (window.turnstile && typeof window.turnstile.getResponse === "function") {
+            const t = window.turnstile.getResponse();
+            if (t) return t;
+          }
+        } catch {}
+        const inp = document.querySelector('input[name="cf-turnstile-response"]');
+        return inp && inp.value ? inp.value : null;
+      });
+
+      if (token) {
+        console.log(`✅ Turnstile token obtained via ${safeLog(proxyUrl)} (len=${token.length})`);
+        // Exchange immediately via the same proxy
+        try {
+          const session = await exchangeSessionViaProxy(token, proxyUrl);
+          console.log(`🎟️ Cobalt session JWT OK (ttl=${session.exp}s)`);
+          return {
+            token: session.token,
+            exp: Math.floor(Date.now() / 1000) + Number(session.exp || 120),
+          };
+        } catch (exErr) {
+          console.log(`⚠️ Same-proxy /session failed (${exErr.message}), trying direct /session...`);
+          const directSession = await exchangeSessionViaProxy(token, null);
+          console.log(`🎟️ Cobalt session JWT OK via direct (ttl=${directSession.exp}s)`);
+          return {
+            token: directSession.token,
+            exp: Math.floor(Date.now() / 1000) + Number(directSession.exp || 120),
+          };
+        }
+      }
+
+      if (clicks < 4) {
+        const clicked = await clickTurnstile(page);
+        if (clicked) clicks++;
+      }
+      await page.waitForTimeout(1500);
+    }
+
+    console.log(`⏱️ Turnstile timed out on ${safeLog(proxyUrl)}`);
+    return null;
+  } catch (err) {
+    console.log(`⚠️ Proxy ${safeLog(proxyUrl)} failed: ${(err.message || "").slice(0, 120)}`);
+    return null;
+  } finally {
+    await browser.close().catch(() => {});
+  }
+}
+
+// ---- 6. Parallel Browser Pool (First Valid JWT Wins) ----
+async function mintInBatch(proxies, concurrency = BROWSER_CONCURRENCY) {
+  const queue = proxies.slice();
+  const inFlight = new Set();
+  let winner = null;
+
+  const launchNext = () => {
+    const proxyUrl = queue.shift();
+    if (!proxyUrl) return;
+    const p = mintWithProxy(proxyUrl)
+      .then((res) => {
+        if (res && !winner) winner = res;
+      })
+      .catch(() => null)
+      .finally(() => inFlight.delete(p));
+    inFlight.add(p);
   };
 
-  let browser;
-  try {
-    browser = await chromium.launch({
-      ...launchOpts,
-      channel: "chrome",
-      proxy: proxyUrl ? { server: proxyUrl } : undefined,
-    });
-  } catch (e) {
-    console.error(`chrome channel launch failed (${e.message.slice(0, 100)}), falling back to bundled chromium`);
-    browser = await chromium.launch({
-      ...launchOpts,
-      proxy: proxyUrl ? { server: proxyUrl } : undefined,
-    });
+  while (!winner && (queue.length || inFlight.size)) {
+    while (inFlight.size < concurrency && queue.length && !winner) {
+      launchNext();
+    }
+    if (!inFlight.size) break;
+    await Promise.race([...inFlight]);
+    if (winner) break;
   }
-
-  const context = await browser.newContext({ viewport: { width: 1366, height: 768 } });
-  const page = await context.newPage();
-  const logs = captureConsole(page, "browser");
-
-  await page.goto(TARGET_SITE, { wait: "load", timeout: 60000 });
-
-  // Wait for the site's own Turnstile to load (SvelteKit loads it dynamically)
-  await page.waitForFunction(() => !!(window.turnstile && window.turnstile.render), { timeout: 30000 });
-
-  // Explicitly fire render() so the widget is in interactive state — some
-  // Turnstile versions auto-exec silently and getResponse() stays empty.
-  try {
-    await page.evaluate(() => {
-      if (window.turnstile && typeof window.turnstile.render === "function") {
-        window.turnstile.render(function () {});
-      }
-    });
-  } catch {}
-
-  // Poll for the token
-  let token = null;
-  for (let i = 0; i < 45 && !token; i++) {
-    token = await page.evaluate(() => {
-      try { return window.turnstile.getResponse(); } catch { return null; }
-    });
-    if (token) break;
-    await sleep(1000);
-  }
-
-  // Take a screenshot so you can SEE why it failed in the Actions logs
-  try {
-    fs.writeFileSync("turnstile-fail.png", await page.screenshot());
-  } catch {}
-
-  await browser.close().catch(() => {});
-
-  if (!token) {
-    if (logs.length) console.log("turnstile console logs:\n" + logs.join("\n"));
-    throw new Error("browser did not issue a token within 45s");
-  }
-  return token;
+  return winner;
 }
 
-// ---- CapSolver (LAST RESORT only) ----
-async function solveWithCapsolver() {
-  const key = process.env.CAPSOLVER_KEY;
-  if (!key) return null;
-  const create = await fetch("https://api.capsolver.com/createTask", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
-      clientKey: key,
-      task: { type: "AntiTurnstileTaskProxyLess", websiteURL: TARGET_SITE, websiteKey: SITEKEY },
-    }),
-  }).then((r) => r.json());
-  if (!create.taskId) throw new Error("capsolver createTask failed: " + JSON.stringify(create));
-  for (let i = 0; i < 30; i++) {
-    const res = await fetch("https://api.capsolver.com/getTaskResult", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ clientKey: key, taskId: create.taskId }),
-    }).then((r) => r.json());
-    if (res.status === "ready") return res.solution.token;
-    if (res.errorId) throw new Error("capsolver error: " + (res.error?.errorMessage || "?"));
-    await sleep(2000);
+// ---- 7. Push JWT to Render ----
+async function pushToRender(session) {
+  if (!RENDER_AUTH_SECRET) {
+    throw new Error("RENDER_AUTH_SECRET is missing.");
   }
-  throw new Error("capsolver timed out");
-}
-
-// ---- Exchange token -> session JWT ----
-async function exchangeSession(token) {
-  const sess = await fetch(`${API_BASE}/session`, {
+  console.log(`\n🚀 Pushing JWT to ${RENDER_AUTH_URL}...`);
+  const res = await fetch(RENDER_AUTH_URL, {
     method: "POST",
-    headers: { "cf-turnstile-response": token, Accept: "application/json" },
-    redirect: "manual",
+    headers: {
+      "Content-Type": "application/json",
+      "x-auth-secret": RENDER_AUTH_SECRET,
+    },
+    body: JSON.stringify({ token: session.token, exp: session.exp }),
     signal: AbortSignal.timeout(20000),
-  }).then((r) => r.json());
-
-  if (!sess || !sess.token) {
-    const code = sess?.error?.code || "?";
-    throw new Error(`session exchange failed (code: ${code}): ${JSON.stringify(sess).slice(0, 300)}`);
-  }
-  return { token: sess.token, exp: Math.floor(Date.now() / 1000) + sess.exp };
+  });
+  const text = await res.text();
+  console.log(`🚀 Render response (HTTP ${res.status}): ${text.slice(0, 200)}`);
+  if (!res.ok) throw new Error(`Render rejected JWT: HTTP ${res.status}`);
 }
 
-async function main() {
+// ---- Main ----
+async function run() {
   const started = Date.now();
-  let session = null;
 
-  // Step 0: manual override
-  if (process.env.TURNSTILE_TOKEN) {
-    console.log("using TURNSTILE_TOKEN from env (manual override)");
-    session = await exchangeSession(process.env.TURNSTILE_TOKEN);
-  } else {
-    // Steps 1-3: load ENTIRE pool, test in batches, scan ALL chunks
-    const envList = parseProxyListEnv();
-    const freeList = await fetchFreeProxies();
-    const pool = [...new Set([...envList, ...freeList])];
-    console.log(`loaded ${pool.length} proxies (env: ${envList.length}, free feeds: ${freeList.length})`);
+  // Verify live sitekey (informational)
+  try {
+    const info = await fetch(`${API_BASE}/`, { signal: AbortSignal.timeout(10000) }).then((r) =>
+      r.json()
+    );
+    console.log(`[1/3] Live sitekey: ${info?.cobalt?.turnstileSitekey || DEFAULT_SITEKEY}`);
+  } catch {
+    console.log(`[1/3] Using default sitekey: ${DEFAULT_SITEKEY}`);
+  }
 
-    const working = await findWorkingProxies(pool);
-    if (!working.length) throw new Error("no working proxies found in the pool");
+  const allFreeProxies = await fetchAllFreeProxies();
+  console.log(`[2/3] Loaded ${allFreeProxies.length} unique free proxies.`);
+  if (allFreeProxies.length === 0) {
+    throw new Error("No free proxies could be fetched from feeds.");
+  }
 
-    // Try DIRECT first, then working proxies sequentially
-    let attempts = 0;
-    for (const proxy of [null, ...working]) {
-      attempts++;
-      if (attempts > MAX_PROXY_ATTEMPTS) break;
-      if (Date.now() - started > DEADLINE_MS) {
-        console.error("deadline reached — stopping proxy attempts");
-        break;
-      }
-      try {
-        console.log(`mint attempt ${attempts}/${MAX_PROXY_ATTEMPTS} via ${proxy ? safeLog(proxy) : "DIRECT"}`);
-        const token = await browserTokenOnce(proxy);
-        console.log(`token obtained (len ${token.length}), exchanging...`);
-        session = await exchangeSession(token);
-        console.log("session OK, exp:", session.exp);
-        break;
-      } catch (e) {
-        console.error(`attempt ${attempts} failed: ${e.message}`);
-        await sleep(1000);
-      }
+  let offset = 0;
+  let round = 1;
+
+  while (offset < allFreeProxies.length && Date.now() - started < RUN_BUDGET_MS) {
+    const chunk = allFreeProxies.slice(offset, offset + FREE_BATCH_SIZE);
+    offset += FREE_BATCH_SIZE;
+
+    console.log(
+      `\n🔄 Round ${round++}: testing ${chunk.length} proxies (${allFreeProxies.length - offset} remaining)...`
+    );
+    const workingProxies = await findWorkingHttpProxies(chunk);
+    console.log(`✅ Found ${workingProxies.length} working proxies in this batch.`);
+
+    if (workingProxies.length === 0) continue;
+
+    const session = await mintInBatch(workingProxies, BROWSER_CONCURRENCY);
+    if (session) {
+      await pushToRender(session);
+      console.log("🎉 DONE: Fresh Cobalt JWT delivered to Render.");
+      process.exit(0);
     }
   }
 
-  if (!session) {
-    try {
-      const token = await solveWithCapsolver();
-      if (!token) throw new Error("no CAPSOLVER_KEY set");
-      console.log(`capsolver token obtained (len ${token.length}), exchanging...`);
-      session = await exchangeSession(token);
-      console.log("session OK, exp:", session.exp);
-    } catch (e) {
-      throw new Error(`all token sources exhausted: ${e.message}`);
-    }
-  }
-
-  // Step 5: push JWT to Render
-  const authUrl =
-    process.env.RENDER_AUTH_URL ||
-    (process.env.RENDER_BASE_URL ? process.env.RENDER_BASE_URL.replace(/\/$/, "") + "/auth" : null) ||
-    DEFAULT_AUTH_URL;
-  const authSecret = process.env.RENDER_AUTH_SECRET || DEFAULT_AUTH_SECRET;
-  if (authUrl && authSecret) {
-    const payload = { token: session.token, exp: session.exp };
-    const push = await fetch(authUrl, {
-      method: "POST",
-      headers: { "Content-Type": "application/json", "x-auth-secret": authSecret },
-      body: JSON.stringify(payload),
-      signal: AbortSignal.timeout(20000),
-    });
-    const text = await push.text();
-    console.log(`pushed JWT to ${authUrl} -> HTTP ${push.status}: ${text.slice(0, 200)}`);
-    if (!push.ok) process.exitCode = 1;
-  } else {
-    console.log(JSON.stringify(payload));
-  }
+  fs.mkdirSync(ARTIFACT_DIR, { recursive: true });
+  fs.writeFileSync(
+    path.join(ARTIFACT_DIR, "failure.txt"),
+    `Exhausted proxy rounds or time budget after ${Math.round((Date.now() - started) / 1000)}s.\n`
+  );
+  throw new Error("All tested proxy batches failed or run budget exhausted.");
 }
 
-main().catch((e) => {
-  console.error("FAILED:", e.message);
-  process.exitCode = 1;
+run().catch((err) => {
+  console.error("❌ FATAL:", err.message);
+  process.exit(1);
 });
