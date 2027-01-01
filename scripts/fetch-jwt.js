@@ -3,6 +3,7 @@ const https = require("https");
 const fs = require("fs");
 const path = require("path");
 const { HttpsProxyAgent } = require("https-proxy-agent");
+const { SocksProxyAgent } = require("socks-proxy-agent");
 
 const SITE_URL = "https://cobalt.meowing.de/";
 const API_BASE = "https://cobalt-api.meowing.de";
@@ -13,9 +14,9 @@ const RENDER_AUTH_URL = (
 ).trim();
 const RENDER_AUTH_SECRET = (process.env.RENDER_AUTH_SECRET || "").trim();
 
-const FREE_BATCH_SIZE = 200;       // Scan 200 proxies per round
-const PROXY_TEST_CONCURRENCY = 80; // Test 80 proxies simultaneously
-const BROWSER_CONCURRENCY = 4;     // Run 4 headed Chrome instances in parallel
+const FREE_BATCH_SIZE = 200;
+const PROXY_TEST_CONCURRENCY = 80;
+const BROWSER_CONCURRENCY = 4;
 const RUN_BUDGET_MS = 11 * 60 * 1000;
 const ARTIFACT_DIR = path.join(process.cwd(), "debug-artifacts");
 
@@ -23,21 +24,26 @@ process.on("unhandledRejection", (e) => console.error("Unhandled:", e?.message |
 
 const safeLog = (p) => (p ? p.replace(/:\/\/[^@]+@/, "://***@") : "DIRECT (no proxy)");
 
-// ---- 1. Free Proxy Feeds ----
+// ---- 1. Fresh, Pre-Validated Free Proxy Feeds (SOCKS5 + HTTP) ----
 const FREE_PROXY_FEEDS = [
-  "https://raw.githubusercontent.com/monosans/proxy-list/main/proxies/http.txt",
-  "https://raw.githubusercontent.com/TheSpeedX/PROXY-List/master/http.txt",
-  "https://raw.githubusercontent.com/clarketm/proxy-list/master/proxy-list-raw.txt",
-  "https://raw.githubusercontent.com/ShiftyTR/Proxy-List/master/http.txt",
-  "https://raw.githubusercontent.com/ShiftyTR/Proxy-List/master/https.txt",
-  "https://raw.githubusercontent.com/proxifly/free-proxy-list/main/proxies/protocols/http/data.txt",
-  "https://api.proxyscrape.com/v2/?request=displayproxies&protocol=http&timeout=5000&country=all&ssl=yes&anonymity=all",
+  // Updated every 30 minutes (verified working)
+  { proto: "socks5", url: "https://raw.githubusercontent.com/iplocate/free-proxy-list/main/protocols/socks5.txt" },
+  { proto: "http",   url: "https://raw.githubusercontent.com/iplocate/free-proxy-list/main/protocols/https.txt" },
+  { proto: "http",   url: "https://raw.githubusercontent.com/iplocate/free-proxy-list/main/protocols/http.txt" },
+  { proto: "socks5", url: "https://raw.githubusercontent.com/proxmint/free-proxy-list/main/proxies/socks5.txt" },
+  { proto: "http",   url: "https://raw.githubusercontent.com/proxmint/free-proxy-list/main/proxies/https.txt" },
+  { proto: "http",   url: "https://raw.githubusercontent.com/proxmint/free-proxy-list/main/proxies/http.txt" },
+  // High-volume fallback lists
+  { proto: "socks5", url: "https://raw.githubusercontent.com/monosans/proxy-list/main/proxies/socks5.txt" },
+  { proto: "http",   url: "https://raw.githubusercontent.com/monosans/proxy-list/main/proxies/http.txt" },
+  { proto: "socks5", url: "https://raw.githubusercontent.com/TheSpeedX/PROXY-List/master/socks5.txt" },
+  { proto: "http",   url: "https://raw.githubusercontent.com/TheSpeedX/PROXY-List/master/http.txt" },
 ];
 
 async function fetchAllFreeProxies() {
   const set = new Set();
   await Promise.all(
-    FREE_PROXY_FEEDS.map(async (url) => {
+    FREE_PROXY_FEEDS.map(async ({ proto, url }) => {
       try {
         const res = await fetch(url, { signal: AbortSignal.timeout(10000) });
         if (!res.ok) return;
@@ -46,59 +52,54 @@ async function fetchAllFreeProxies() {
           line = line.trim();
           if (!line || line.startsWith("#")) continue;
           const match = line.match(/(\d{1,3}(?:\.\d{1,3}){3}:\d{2,5})/);
-          if (match) set.add(`http://${match[1]}`);
+          if (match) set.add(`${proto}://${match[1]}`);
         }
       } catch {}
     })
   );
-  return [...set].sort(() => Math.random() - 0.5);
+  // Put SOCKS5 first (much better HTTPS tunneling), shuffled within each group
+  const all = [...set].sort(() => Math.random() - 0.5);
+  const socks = all.filter((p) => p.startsWith("socks5://"));
+  const http = all.filter((p) => !p.startsWith("socks5://"));
+  return [...socks, ...http];
 }
 
-// ---- 2. Verify Proxy Can Reach Cloudflare Turnstile Over Valid TLS ----
-function testCloudflareProxy(proxyUrl, timeoutMs = 4500) {
+function makeAgent(proxyUrl) {
+  if (!proxyUrl) return undefined;
+  return proxyUrl.startsWith("socks")
+    ? new SocksProxyAgent(proxyUrl)
+    : new HttpsProxyAgent(proxyUrl);
+}
+
+// ---- 2. Fast HTTPS Tunnel Scanner (tests against cobalt-api.meowing.de/) ----
+function testProxy(proxyUrl, timeoutMs = 5000) {
   return new Promise((resolve) => {
     const start = Date.now();
     let settled = false;
-    const agent = new HttpsProxyAgent(proxyUrl);
+    const agent = makeAgent(proxyUrl);
     let req;
     const done = (result) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
       try { req?.destroy(); } catch {}
-      try { agent.destroy(); } catch {}
+      try { agent?.destroy?.(); } catch {}
       resolve(result);
     };
     const timer = setTimeout(() => done(null), timeoutMs);
     try {
       req = https.request(
         {
-          hostname: "challenges.cloudflare.com",
+          hostname: "cobalt-api.meowing.de",
           port: 443,
-          path: "/turnstile/v0/api.js",
+          path: "/",
           method: "GET",
-          headers: { "User-Agent": "Mozilla/5.0" },
+          headers: { Accept: "application/json", "User-Agent": "Mozilla/5.0" },
           agent,
         },
         (res) => {
-          if (res.statusCode !== 200) {
-            res.resume();
-            return done(null);
-          }
-          let chunk = "";
-          res.setEncoding("utf8");
-          res.on("data", (d) => {
-            chunk += d;
-            if (chunk.length > 200) {
-              res.destroy();
-              const valid = /turnstile|cloudflare/i.test(chunk);
-              done(valid ? { proxyUrl, ms: Date.now() - start } : null);
-            }
-          });
-          res.on("end", () => {
-            done(/turnstile|cloudflare/i.test(chunk) ? { proxyUrl, ms: Date.now() - start } : null);
-          });
-          res.on("error", () => done(null));
+          res.resume();
+          done(res.statusCode === 200 ? { proxyUrl, ms: Date.now() - start } : null);
         }
       );
       req.on("error", () => done(null));
@@ -110,11 +111,11 @@ function testCloudflareProxy(proxyUrl, timeoutMs = 4500) {
 }
 
 async function findWorkingProxies(proxiesToTest) {
-  console.log(`🔎 Scanning ${proxiesToTest.length} proxies against challenges.cloudflare.com...`);
+  console.log(`🔎 Scanning ${proxiesToTest.length} proxies (HTTPS tunnel to cobalt-api.meowing.de)...`);
   const working = [];
   for (let i = 0; i < proxiesToTest.length; i += PROXY_TEST_CONCURRENCY) {
     const batch = proxiesToTest.slice(i, i + PROXY_TEST_CONCURRENCY);
-    const results = await Promise.all(batch.map((p) => testCloudflareProxy(p, 4500)));
+    const results = await Promise.all(batch.map((p) => testProxy(p, 5000)));
     for (const r of results) if (r) working.push(r);
   }
   working.sort((a, b) => a.ms - b.ms);
@@ -123,7 +124,11 @@ async function findWorkingProxies(proxiesToTest) {
 
 function parseProxyForChrome(proxyUrl) {
   const u = new URL(proxyUrl);
-  const cfg = { server: `${u.hostname}:${u.port}` };
+  // Chrome expects socks5://host:port for SOCKS5, or host:port for HTTP
+  const server = u.protocol.startsWith("socks")
+    ? `${u.protocol}//${u.hostname}:${u.port}`
+    : `${u.hostname}:${u.port}`;
+  const cfg = { server };
   if (u.username) cfg.username = decodeURIComponent(u.username);
   if (u.password) cfg.password = decodeURIComponent(u.password);
   return cfg;
@@ -132,7 +137,7 @@ function parseProxyForChrome(proxyUrl) {
 // ---- 3. Exchange Turnstile Token for Cobalt Session JWT ----
 function exchangeSession(turnstileToken, proxyUrl) {
   return new Promise((resolve, reject) => {
-    const agent = proxyUrl ? new HttpsProxyAgent(proxyUrl) : undefined;
+    const agent = makeAgent(proxyUrl);
     let settled = false;
     let req;
     const done = (err, data) => {
@@ -140,7 +145,7 @@ function exchangeSession(turnstileToken, proxyUrl) {
       settled = true;
       clearTimeout(timer);
       try { req?.destroy(); } catch {}
-      try { agent?.destroy(); } catch {}
+      try { agent?.destroy?.(); } catch {}
       if (err) reject(err);
       else resolve(data);
     };
@@ -247,7 +252,6 @@ async function mintWithProxy(proxyUrl, sitekey) {
   const context = await browser.newContext({ viewport: { width: 1280, height: 720 } });
   const page = await context.newPage();
 
-  // Serve minimal Turnstile HTML on the exact cobalt.meowing.de origin
   await page.route("https://cobalt.meowing.de/**", (route) => {
     if (route.request().resourceType() === "document") {
       return route.fulfill({
@@ -261,7 +265,7 @@ async function mintWithProxy(proxyUrl, sitekey) {
 
   try {
     await page.goto(SITE_URL, { waitUntil: "domcontentloaded", timeout: 15000 });
-    await page.waitForFunction(() => !!window.turnstile, { timeout: 18000 });
+    await page.waitForFunction(() => !!window.turnstile, { timeout: 20000 });
 
     const deadline = Date.now() + 28000;
     let clicks = 0;
@@ -372,7 +376,7 @@ async function run() {
   } catch {}
   console.log(`[1/3] Live sitekey: ${sitekey}`);
 
-  // Fast direct attempt first (takes ~10s; if it works, no proxy needed)
+  // Fast direct attempt first
   const directSession = await mintWithProxy(null, sitekey);
   if (directSession) {
     await pushToRender(directSession);
@@ -381,7 +385,7 @@ async function run() {
   }
 
   const allFreeProxies = await fetchAllFreeProxies();
-  console.log(`[2/3] Loaded ${allFreeProxies.length} unique free proxies.`);
+  console.log(`[2/3] Loaded ${allFreeProxies.length} unique free proxies (SOCKS5 prioritized).`);
   if (allFreeProxies.length === 0) throw new Error("No free proxies fetched.");
 
   let offset = 0;
@@ -395,7 +399,7 @@ async function run() {
       `\n🔄 Round ${round++}: scanning ${chunk.length} proxies (${allFreeProxies.length - offset} remaining)...`
     );
     const workingProxies = await findWorkingProxies(chunk);
-    console.log(`✅ Found ${workingProxies.length} Cloudflare-ready proxies in this batch.`);
+    console.log(`✅ Found ${workingProxies.length} working HTTPS proxies in this batch.`);
 
     if (workingProxies.length === 0) continue;
 
