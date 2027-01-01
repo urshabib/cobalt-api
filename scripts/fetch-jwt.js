@@ -17,12 +17,18 @@ const RENDER_AUTH_SECRET = (process.env.RENDER_AUTH_SECRET || "").trim();
 const FREE_BATCH_SIZE = 200;
 const PROXY_TEST_CONCURRENCY = 80;
 const BROWSER_CONCURRENCY = 4;
-const RUN_BUDGET_MS = 11 * 60 * 1000;
+
+// Keep refreshing for 10.5 minutes so it overlaps smoothly with the next 10-min cron
+const RUN_DURATION_MS = 10.5 * 60 * 1000;
+// Start minting the next token ~35s before the current 118s JWT expires
+const REFRESH_BUFFER_SEC = 35;
+
 const ARTIFACT_DIR = path.join(process.cwd(), "debug-artifacts");
 
 process.on("unhandledRejection", (e) => console.error("Unhandled:", e?.message || e));
 
 const safeLog = (p) => p.replace(/:\/\/[^@]+@/, "://***@");
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 // ---- 1. Fresh, Pre-Validated Free Proxy Feeds (SOCKS5 + HTTP) ----
 const FREE_PROXY_FEEDS = [
@@ -251,13 +257,13 @@ function buildMinimalTurnstileHtml(sitekey) {
 </html>`;
 }
 
-// If Render rejects direct /session (IP-checked Turnstile), flip to proxy-bound mode for the next token
+// Shared state across the 10.5-minute run
 let forceProxyBound = false;
-let delivered = false;
+const goodProxies = new Set(); // Remember proxies that already solved Turnstile
 
-// ---- 7. Mint Turnstile Token & Deliver to Render ----
-async function mintWithProxy(proxyUrl, sitekey) {
-  if (delivered) return false;
+// ---- 7. Mint One Token with One Proxy (Scoped to `cycleState`) ----
+async function mintWithProxy(proxyUrl, sitekey, cycleState) {
+  if (cycleState.done) return null;
   console.log(`🔐 Launching headed Chrome via ${safeLog(proxyUrl)}`);
   const browser = await chromium.launch({
     headless: false,
@@ -297,7 +303,7 @@ async function mintWithProxy(proxyUrl, sitekey) {
     const deadline = Date.now() + 28000;
     let clicks = 0;
 
-    while (Date.now() < deadline && !delivered) {
+    while (Date.now() < deadline && !cycleState.done) {
       const state = await page.evaluate(() => {
         const ds = document.body?.dataset || {};
         const inp = document.querySelector('input[name="cf-turnstile-response"]');
@@ -309,24 +315,26 @@ async function mintWithProxy(proxyUrl, sitekey) {
 
       if (state.error) {
         console.log(`⛔ Turnstile error ${state.error} on ${safeLog(proxyUrl)} — skipping.`);
-        return false;
+        goodProxies.delete(proxyUrl);
+        return null;
       }
 
       if (state.token) {
-        if (delivered) return true;
+        if (cycleState.done) return null;
         console.log(`✅ Turnstile token obtained via ${safeLog(proxyUrl)} (len=${state.token.length})`);
+        goodProxies.add(proxyUrl);
 
         // Path A: Let Render exchange the Turnstile token from Render's own IP
         if (!forceProxyBound) {
           const push = await pushToRender({ turnstileToken: state.token });
           if (push.ok) {
-            delivered = true;
-            return true;
+            cycleState.done = true;
+            return { secondsLeft: Number(push.data?.secondsLeft || 115) };
           }
           if (push.data?.retryWithProxy) {
             console.log("↪️ Render direct /session rejected — switching to proxy-bound JWT mode.");
             forceProxyBound = true;
-            return false;
+            return null;
           }
           throw new Error(`Render rejected auth: HTTP ${push.status}`);
         }
@@ -334,14 +342,15 @@ async function mintWithProxy(proxyUrl, sitekey) {
         // Path B: Exchange via same proxy & send { token, exp, proxyUrl } to Render
         const session = await exchangeSessionViaProxy(state.token, proxyUrl);
         console.log(`🎟️ Proxy-bound Cobalt JWT OK (ttl=${session.exp}s)`);
+        const ttl = Number(session.exp || 115);
         const push = await pushToRender({
           token: session.token,
-          exp: Math.floor(Date.now() / 1000) + Number(session.exp || 120),
+          exp: Math.floor(Date.now() / 1000) + ttl,
           proxyUrl,
         });
         if (push.ok) {
-          delivered = true;
-          return true;
+          cycleState.done = true;
+          return { secondsLeft: Number(push.data?.secondsLeft || ttl) };
         }
         throw new Error(`Render rejected proxy-bound JWT: HTTP ${push.status}`);
       }
@@ -354,41 +363,52 @@ async function mintWithProxy(proxyUrl, sitekey) {
     }
 
     console.log(`⏱️ Turnstile timed out on ${safeLog(proxyUrl)}`);
-    return false;
+    goodProxies.delete(proxyUrl);
+    return null;
   } catch (err) {
     console.log(`⚠️ ${safeLog(proxyUrl)} failed: ${(err.message || "").slice(0, 120)}`);
-    return false;
+    goodProxies.delete(proxyUrl);
+    return null;
   } finally {
     await browser.close().catch(() => {});
   }
 }
 
-// ---- 8. Parallel Browser Pool ----
+// ---- 8. Parallel Browser Pool for One Refresh Cycle ----
 async function mintInBatch(proxies, sitekey, concurrency = BROWSER_CONCURRENCY) {
   const queue = proxies.slice();
   const inFlight = new Set();
+  const cycleState = { done: false };
+  let result = null;
 
   const launchNext = () => {
     const proxyUrl = queue.shift();
     if (!proxyUrl) return;
-    const p = mintWithProxy(proxyUrl, sitekey)
-      .catch(() => false)
+    const p = mintWithProxy(proxyUrl, sitekey, cycleState)
+      .then((res) => {
+        if (res && !result) result = res;
+      })
+      .catch(() => null)
       .finally(() => inFlight.delete(p));
     inFlight.add(p);
   };
 
-  while (!delivered && (queue.length || inFlight.size)) {
-    while (inFlight.size < concurrency && queue.length && !delivered) launchNext();
+  while (!cycleState.done && (queue.length || inFlight.size)) {
+    while (inFlight.size < concurrency && queue.length && !cycleState.done) launchNext();
     if (!inFlight.size) break;
     await Promise.race([...inFlight]);
-    if (delivered) break;
+    if (cycleState.done) break;
   }
-  return delivered;
+
+  // Wait briefly for remaining browsers in this batch to close cleanly
+  await Promise.allSettled([...inFlight]);
+  return result;
 }
 
-// ---- Main ----
+// ---- Main Continuous 10.5-Minute Loop ----
 async function run() {
   const started = Date.now();
+  const endTime = started + RUN_DURATION_MS;
 
   let sitekey = DEFAULT_SITEKEY;
   try {
@@ -405,32 +425,72 @@ async function run() {
 
   let offset = 0;
   let round = 1;
+  let totalDelivered = 0;
 
-  while (offset < allFreeProxies.length && Date.now() - started < RUN_BUDGET_MS) {
-    const chunk = allFreeProxies.slice(offset, offset + FREE_BATCH_SIZE);
-    offset += FREE_BATCH_SIZE;
+  while (Date.now() < endTime) {
+    let delivered = null;
 
-    console.log(
-      `\n🔄 Round ${round++}: scanning ${chunk.length} proxies (${allFreeProxies.length - offset} remaining)...`
-    );
-    const workingProxies = await findWorkingProxies(chunk);
-    console.log(`✅ Found ${workingProxies.length} working HTTPS proxies in this batch.`);
+    // 1) Try already-proven proxies from earlier in this run first (fast path)
+    if (goodProxies.size > 0) {
+      const fastList = [...goodProxies];
+      console.log(`\n⚡ Cycle ${totalDelivered + 1}: reusing ${fastList.length} proven proxy(s)...`);
+      delivered = await mintInBatch(fastList, sitekey, Math.min(BROWSER_CONCURRENCY, fastList.length));
+    }
 
-    if (workingProxies.length === 0) continue;
+    // 2) Otherwise scan fresh 200-proxy batches until one succeeds or time runs out
+    while (!delivered && Date.now() < endTime) {
+      if (offset >= allFreeProxies.length) {
+        offset = 0; // Wrap around if we somehow exhausted all 11k+ proxies
+      }
+      const chunk = allFreeProxies.slice(offset, offset + FREE_BATCH_SIZE);
+      offset += FREE_BATCH_SIZE;
 
-    const ok = await mintInBatch(workingProxies, sitekey, BROWSER_CONCURRENCY);
-    if (ok) {
-      console.log("🎉 DONE: Fresh Cobalt JWT active on Render.");
-      process.exit(0);
+      console.log(
+        `\n🔄 Round ${round++}: scanning ${chunk.length} proxies (${allFreeProxies.length - offset} remaining)...`
+      );
+      const workingProxies = await findWorkingProxies(chunk);
+      console.log(`✅ Found ${workingProxies.length} working HTTPS proxies in this batch.`);
+
+      if (workingProxies.length === 0) continue;
+
+      delivered = await mintInBatch(workingProxies, sitekey, BROWSER_CONCURRENCY);
+    }
+
+    if (delivered) {
+      totalDelivered++;
+      const remainingRunMs = endTime - Date.now();
+      const waitSec = Math.max(15, (delivered.secondsLeft || 115) - REFRESH_BUFFER_SEC);
+      const waitMs = waitSec * 1000;
+
+      console.log(
+        `🎉 Token #${totalDelivered} active on Render (ttl=${delivered.secondsLeft}s). ` +
+        `Run time left: ${Math.max(0, Math.round(remainingRunMs / 1000))}s.`
+      );
+
+      if (remainingRunMs <= 15000) {
+        console.log("🏁 Run window complete — handing off to next scheduled run.");
+        break;
+      }
+
+      const actualSleepMs = Math.min(waitMs, remainingRunMs - 10000);
+      if (actualSleepMs > 0) {
+        console.log(`⏳ Sleeping ${Math.round(actualSleepMs / 1000)}s before next refresh...`);
+        await sleep(actualSleepMs);
+      }
     }
   }
 
-  fs.mkdirSync(ARTIFACT_DIR, { recursive: true });
-  fs.writeFileSync(
-    path.join(ARTIFACT_DIR, "failure.txt"),
-    `Exhausted proxy rounds or time budget after ${Math.round((Date.now() - started) / 1000)}s.\n`
-  );
-  throw new Error("All tested proxy batches failed or run budget exhausted.");
+  if (totalDelivered === 0) {
+    fs.mkdirSync(ARTIFACT_DIR, { recursive: true });
+    fs.writeFileSync(
+      path.join(ARTIFACT_DIR, "failure.txt"),
+      `Delivered 0 tokens in ${Math.round((Date.now() - started) / 1000)}s.\n`
+    );
+    throw new Error("No tokens were delivered before the run window ended.");
+  }
+
+  console.log(`✅ Finished cleanly. Total tokens delivered this run: ${totalDelivered}`);
+  process.exit(0);
 }
 
 run().catch((err) => {
