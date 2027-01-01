@@ -10,8 +10,6 @@ const RENDER_AUTH_URL = (
 ).trim();
 const RENDER_AUTH_SECRET = (process.env.RENDER_AUTH_SECRET || "").trim();
 
-const DIRECTORY_PAGE_URL = "https://cobalt.directory/service#youtube";
-
 const FREE_BATCH_SIZE = 200;
 const PROXY_TEST_CONCURRENCY = 80;
 const BROWSER_CONCURRENCY = 4;
@@ -19,8 +17,9 @@ const RUN_DURATION_MS = 10.5 * 60 * 1000;
 const CYCLE_DELAY_MS = 1500;
 const ARTIFACT_DIR = path.join(process.cwd(), "debug-artifacts");
 
-// Verified fallback seeds (used in addition to live cobalt.directory results)
-const SEED_INSTANCES = [
+// All Cobalt instances (verified working ones listed first so Render gets them immediately)
+const ALL_INSTANCES = [
+  // Currently working
   { apiBase: "https://cobalt-api.meowing.de", siteOrigin: "https://cobalt.meowing.de" },
   { apiBase: "https://nuko-c.meowing.de", siteOrigin: "https://cobalt.meowing.de" },
   { apiBase: "https://cobalt-alpha.canine.tools", siteOrigin: "https://cobalt.canine.tools" },
@@ -31,6 +30,24 @@ const SEED_INSTANCES = [
   { apiBase: "https://api.cobalt.rpkiinval.id", siteOrigin: "https://cobalt.rpkiinval.id" },
   { apiBase: "https://cobalt-api.wbreiler.com", siteOrigin: "https://cobalt.wbreiler.com" },
   { apiBase: "https://api.qwkuns.me", siteOrigin: "https://qwkuns.me" },
+
+  // Additional instances (pinged at startup; included automatically if online)
+  { apiBase: "https://bergung-api.hoffnungfuerdiezukunft.net", siteOrigin: "https://bergung.hoffnungfuerdiezukunft.net" },
+  { apiBase: "https://capi.3kh0.net", siteOrigin: "https://cobalt.3kh0.net" },
+  { apiBase: "https://cobaltapi.cjs.nz", siteOrigin: "https://cobalt.cjs.nz" },
+  { apiBase: "https://melon.clxxped.lol", siteOrigin: "https://cobalt.clxxped.lol" },
+  { apiBase: "https://lime.clxxped.lol", siteOrigin: "https://cobalt.clxxped.lol" },
+  { apiBase: "https://apicobalt.girlskissing.top", siteOrigin: "https://cobalt.girlskissing.top" },
+  { apiBase: "https://api.cobalt.hackclub.com", siteOrigin: "https://cobalt.hackclub.com" },
+  { apiBase: "https://cobaltapi.kittycat.boo", siteOrigin: "https://cobalt.kittycat.boo" },
+  { apiBase: "https://fox.kittycat.boo", siteOrigin: "https://cobalt.kittycat.boo" },
+  { apiBase: "https://dog.kittycat.boo", siteOrigin: "https://cobalt.kittycat.boo" },
+  { apiBase: "https://cobalt-api.lamps-dev.dev", siteOrigin: "https://cobalt.lamps-dev.dev" },
+  { apiBase: "https://yuuri-c.meowing.de", siteOrigin: "https://cobalt.meowing.de" },
+  { apiBase: "https://eulogy-c.meowing.de", siteOrigin: "https://cobalt.meowing.de" },
+  { apiBase: "https://cobaltapi.squair.xyz", siteOrigin: "https://cobalt.squair.xyz" },
+  { apiBase: "https://kitty.tame.gg", siteOrigin: "https://cobalt.tame.gg" },
+  { apiBase: "https://rue-cobalt.xenon.zone", siteOrigin: "https://cobalt.xenon.zone" },
 ];
 
 process.on("unhandledRejection", (e) => console.error("Unhandled:", e?.message || e));
@@ -38,7 +55,47 @@ process.on("unhandledRejection", (e) => console.error("Unhandled:", e?.message |
 const safeLog = (p) => (p ? p.replace(/:\/\/[^@]+@/, "://***@") : "DIRECT");
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-// ---- 1. Free Proxy Feeds (SOCKS5 + HTTP) ----
+// ---- 1. Ping All Instances in Parallel (GET /) ----
+async function probeInstance(candidate) {
+  try {
+    const res = await fetch(`${candidate.apiBase}/`, {
+      headers: { Accept: "application/json", "User-Agent": "Mozilla/5.0" },
+      signal: AbortSignal.timeout(7000),
+    });
+    if (!res.ok) return null;
+    const info = await res.json();
+    const cobalt = info?.cobalt;
+    if (!cobalt) return null;
+
+    if (Array.isArray(cobalt.services) && !cobalt.services.includes("youtube")) {
+      return null;
+    }
+
+    return {
+      apiBase: candidate.apiBase,
+      siteOrigin: candidate.siteOrigin,
+      sitekey: cobalt.turnstileSitekey || null,
+      open: !cobalt.turnstileSitekey,
+    };
+  } catch {
+    return null;
+  }
+}
+
+async function pingAllInstances() {
+  console.log(`[1/3] Pinging all ${ALL_INSTANCES.length} Cobalt APIs...`);
+  const probed = await Promise.all(ALL_INSTANCES.map(probeInstance));
+  const live = probed.filter(Boolean);
+
+  for (const inst of live) {
+    console.log(
+      `      • ${inst.apiBase} (${inst.open ? "OPEN" : "Turnstile"} | frontend: ${inst.siteOrigin})`
+    );
+  }
+  return live;
+}
+
+// ---- 2. Free Proxy Feeds (SOCKS5 + HTTP) ----
 const FREE_PROXY_FEEDS = [
   { proto: "socks5", url: "https://raw.githubusercontent.com/iplocate/free-proxy-list/main/protocols/socks5.txt" },
   { proto: "http",   url: "https://raw.githubusercontent.com/iplocate/free-proxy-list/main/protocols/https.txt" },
@@ -93,7 +150,7 @@ function parseProxyForChrome(proxyUrl) {
   return cfg;
 }
 
-// ---- 2. Fast HTTPS Tunnel Scanner ----
+// ---- 3. Fast HTTPS Tunnel Scanner ----
 function testProxy(proxyUrl, testHost, timeoutMs = 5000) {
   return new Promise((resolve) => {
     const start = Date.now();
@@ -142,178 +199,6 @@ async function findWorkingProxies(proxiesToTest, testHost) {
   }
   working.sort((a, b) => a.ms - b.ms);
   return working.map((w) => w.proxyUrl);
-}
-
-// ---- 3. Scrape Working YouTube Instances from cobalt.directory (Direct or via Proxy) ----
-async function scrapeWorkingInstancesOnce(proxyUrl = null) {
-  console.log(`[1/3] Scraping ${DIRECTORY_PAGE_URL} via ${safeLog(proxyUrl)}...`);
-  const launchOpts = {
-    headless: false,
-    channel: "chrome",
-    args: [
-      "--no-sandbox",
-      "--disable-dev-shm-usage",
-      "--disable-blink-features=AutomationControlled",
-      "--window-size=1280,720",
-    ],
-  };
-  if (proxyUrl) launchOpts.proxy = parseProxyForChrome(proxyUrl);
-
-  const browser = await chromium.launch(launchOpts);
-  try {
-    const context = await browser.newContext({ viewport: { width: 1280, height: 720 } });
-    const page = await context.newPage();
-
-    await page.goto(DIRECTORY_PAGE_URL, {
-      waitUntil: "domcontentloaded",
-      timeout: 35000,
-    });
-
-    // Wait for page content / table to hydrate
-    await page.waitForSelector("table tr td", { timeout: 15000 }).catch(() => {});
-
-    // Select YouTube if the page hasn't selected it automatically
-    const youtube = page.getByText("YouTube", { exact: true });
-    if (await youtube.count()) {
-      await youtube.first().click().catch(() => {});
-      await page.waitForTimeout(2500);
-    } else {
-      await page.waitForTimeout(2000);
-    }
-
-    const results = await page.evaluate(() => {
-      const output = [];
-      const seen = new Set();
-
-      for (const table of document.querySelectorAll("table")) {
-        const rows = [...table.querySelectorAll("tr")];
-
-        const header = rows.find((row) => {
-          const text = row.innerText.toLowerCase();
-          return (
-            text.includes("frontend") &&
-            text.includes("api") &&
-            text.includes("working")
-          );
-        });
-
-        if (!header) continue;
-
-        for (const row of rows) {
-          const cells = [...row.querySelectorAll("td")];
-          if (cells.length < 4) continue;
-
-          const working = cells[3].innerText.trim();
-          if (!working.includes("✅")) continue;
-
-          const frontend =
-            cells[0].querySelector("a")?.href ||
-            cells[0].innerText.trim();
-
-          const api = cells[1].innerText.trim();
-          if (!frontend || !api) continue;
-
-          const normalize = (value) =>
-            /^https?:\/\//i.test(value) ? value : `https://${value}`;
-
-          const item = {
-            frontend: normalize(frontend),
-            api: normalize(api).replace(/\/+$/, ""),
-            working: true,
-          };
-
-          const key = `${item.frontend}|${item.api}`;
-          if (!seen.has(key)) {
-            seen.add(key);
-            output.push(item);
-          }
-        }
-      }
-
-      return output;
-    });
-
-    if (results.length === 0) {
-      const title = await page.title().catch(() => "");
-      console.log(`      0 rows found via ${safeLog(proxyUrl)} (page title: "${title}")`);
-    } else {
-      console.log(`✅ Scraped ${results.length} ✅ working instances via ${safeLog(proxyUrl)}.`);
-    }
-    return results;
-  } catch (err) {
-    console.log(`⚠️ Directory scrape via ${safeLog(proxyUrl)} failed: ${(err.message || "").slice(0, 110)}`);
-    return [];
-  } finally {
-    await browser.close().catch(() => {});
-  }
-}
-
-async function probeInstance(candidate) {
-  try {
-    const res = await fetch(`${candidate.apiBase}/`, {
-      headers: { Accept: "application/json", "User-Agent": "Mozilla/5.0" },
-      signal: AbortSignal.timeout(8000),
-    });
-    if (!res.ok) return null;
-    const info = await res.json();
-    const cobalt = info?.cobalt;
-    if (!cobalt) return null;
-
-    if (Array.isArray(cobalt.services) && !cobalt.services.includes("youtube")) {
-      return null;
-    }
-
-    return {
-      apiBase: candidate.apiBase,
-      siteOrigin: candidate.siteOrigin,
-      sitekey: cobalt.turnstileSitekey || null,
-      open: !cobalt.turnstileSitekey,
-    };
-  } catch {
-    return null;
-  }
-}
-
-async function discoverLiveInstances(allFreeProxies) {
-  const map = new Map();
-
-  // 1) Try direct scrape first
-  let scraped = await scrapeWorkingInstancesOnce(null);
-
-  // 2) If direct returned 0 (Azure IP blocked/challenged), scrape via working proxies
-  if (scraped.length === 0 && allFreeProxies.length > 0) {
-    console.log("[1/3] Direct scrape returned 0 — scanning proxies to scrape cobalt.directory...");
-    const dirProxies = await findWorkingProxies(allFreeProxies.slice(0, 200), "cobalt.directory");
-    for (const p of dirProxies.slice(0, 5)) {
-      scraped = await scrapeWorkingInstancesOnce(p);
-      if (scraped.length > 0) break;
-    }
-  }
-
-  for (const item of scraped) {
-    try {
-      const apiBase = new URL(item.api).origin;
-      const siteOrigin = new URL(item.frontend).origin;
-      if (!map.has(apiBase)) map.set(apiBase, { apiBase, siteOrigin });
-    } catch {}
-  }
-
-  // 3) Merge verified fallback seeds so we always have working APIs even if directory is down
-  for (const s of SEED_INSTANCES) {
-    if (!map.has(s.apiBase)) map.set(s.apiBase, s);
-  }
-
-  const candidates = [...map.values()];
-  console.log(`[1/3] Probing ${candidates.length} Cobalt APIs...`);
-  const probed = await Promise.all(candidates.map(probeInstance));
-  const live = probed.filter(Boolean);
-
-  for (const inst of live) {
-    console.log(
-      `      • ${inst.apiBase} (${inst.open ? "OPEN" : "Turnstile"} | frontend: ${inst.siteOrigin})`
-    );
-  }
-  return live;
 }
 
 // ---- 4. Fallback: Exchange Turnstile Token via Same Proxy ----
@@ -582,11 +467,7 @@ async function run() {
   const started = Date.now();
   const endTime = started + RUN_DURATION_MS;
 
-  // Load proxies first so the directory scraper can use them if direct fails
-  const allFreeProxies = await fetchAllFreeProxies();
-  console.log(`[0/3] Loaded ${allFreeProxies.length} unique free proxies (SOCKS5 prioritized).`);
-
-  const liveInstances = await discoverLiveInstances(allFreeProxies);
+  const liveInstances = await pingAllInstances();
   if (liveInstances.length === 0) {
     throw new Error("No live Cobalt instances responded to GET /.");
   }
@@ -595,7 +476,7 @@ async function run() {
   const turnstileInstances = liveInstances.filter((i) => !i.open);
 
   console.log(
-    `[2/3] Found ${liveInstances.length} live YouTube Cobalt APIs ` +
+    `[1/3] Found ${liveInstances.length} live YouTube Cobalt APIs ` +
     `(${openInstances.length} open, ${turnstileInstances.length} Turnstile-protected).`
   );
 
@@ -611,10 +492,12 @@ async function run() {
     process.exit(0);
   }
 
+  const allFreeProxies = await fetchAllFreeProxies();
+  console.log(`[2/3] Loaded ${allFreeProxies.length} unique free proxies (SOCKS5 prioritized).`);
   if (allFreeProxies.length === 0) throw new Error("No free proxies fetched.");
 
   const testHost = new URL(turnstileInstances[0].apiBase).hostname;
-  let offset = 200; // Skip first 200 if already used for directory scan
+  let offset = 0;
   let round = 1;
   let instanceIdx = 0;
   const workingPool = [];
@@ -635,7 +518,7 @@ async function run() {
 
     if (Date.now() >= endTime) break;
 
-    // Round-robin through every Turnstile-protected Cobalt API
+    // Round-robin through every live Turnstile-protected Cobalt API
     const targetInstance = turnstileInstances[instanceIdx % turnstileInstances.length];
     instanceIdx++;
 
