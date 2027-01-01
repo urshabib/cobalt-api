@@ -10,6 +10,8 @@ const RENDER_AUTH_URL = (
 ).trim();
 const RENDER_AUTH_SECRET = (process.env.RENDER_AUTH_SECRET || "").trim();
 
+const DIRECTORY_PAGE_URL = "https://cobalt.directory/service#youtube";
+
 const FREE_BATCH_SIZE = 200;
 const PROXY_TEST_CONCURRENCY = 80;
 const BROWSER_CONCURRENCY = 4;
@@ -17,7 +19,7 @@ const RUN_DURATION_MS = 10.5 * 60 * 1000;
 const CYCLE_DELAY_MS = 1500;
 const ARTIFACT_DIR = path.join(process.cwd(), "debug-artifacts");
 
-// Guaranteed seed instance (always included even if directory endpoints change)
+// Guaranteed seed instance (always included)
 const SEED_INSTANCES = [
   { apiBase: "https://cobalt-api.meowing.de", siteOrigin: "https://cobalt.meowing.de" },
 ];
@@ -37,7 +39,6 @@ function guessSiteOrigin(apiBase, frontendHint) {
   }
   try {
     const u = new URL(apiBase);
-    // e.g. cobalt-api.meowing.de -> cobalt.meowing.de, api.cobalt.foo -> cobalt.foo
     const host = u.hostname
       .replace(/^cobalt-api\./i, "cobalt.")
       .replace(/^api\./i, "");
@@ -47,63 +48,177 @@ function guessSiteOrigin(apiBase, frontendHint) {
   }
 }
 
+function addCandidateVariants(map, rawUrl, frontendHint = null) {
+  if (!rawUrl || typeof rawUrl !== "string") return;
+  let cleaned = rawUrl.trim();
+  if (!cleaned) return;
+  if (!cleaned.startsWith("http")) cleaned = `https://${cleaned}`;
+  try {
+    const u = new URL(cleaned);
+    // Ignore directory / social / github links
+    if (/cobalt\.directory|github\.com|discord\.|twitter\.|x\.com|youtube\.com|youtu\.be|cloudflare\.com/i.test(u.hostname)) {
+      return;
+    }
+    const base = u.origin;
+    const siteOrigin = guessSiteOrigin(base, frontendHint);
+    if (!map.has(base)) {
+      map.set(base, { apiBase: base, siteOrigin });
+    }
+  } catch {}
+}
+
+// Parse any JSON payload returned by cobalt.directory's backend APIs
+function extractFromJsonPayload(data, map) {
+  const items = Array.isArray(data)
+    ? data
+    : Array.isArray(data?.data)
+      ? data.data
+      : Array.isArray(data?.instances)
+        ? data.instances
+        : [];
+
+  for (const item of items) {
+    if (!item || typeof item !== "object") continue;
+
+    // Skip instances explicitly marked down for YouTube
+    const yt = item?.services?.youtube ?? item?.tests?.youtube ?? item?.youtube;
+    if (yt === false || yt === "false" || yt === "down" || yt === "fail" || yt === "red") {
+      continue;
+    }
+    if (item?.online === false || item?.status === "down") continue;
+
+    const api = item?.api || item?.apiUrl || item?.url || item?.domain;
+    const frontend = item?.frontend || item?.frontEnd || item?.web || item?.site || null;
+    if (api) addCandidateVariants(map, api, frontend);
+  }
+}
+
+// Open https://cobalt.directory/service#youtube in Chrome, sniff its JSON & scrape green/working rows
+async function scrapeCobaltDirectory(map) {
+  console.log(`[1/3] Opening ${DIRECTORY_PAGE_URL} to discover working YouTube APIs...`);
+  let browser;
+  try {
+    browser = await chromium.launch({
+      headless: false,
+      channel: "chrome",
+      args: ["--no-sandbox", "--disable-dev-shm-usage", "--window-size=1280,720"],
+    });
+    const context = await browser.newContext({ viewport: { width: 1280, height: 720 } });
+    const page = await context.newPage();
+
+    // Sniff any JSON API responses the directory page itself makes
+    page.on("response", async (res) => {
+      try {
+        const ct = res.headers()["content-type"] || "";
+        if (!ct.includes("application/json")) return;
+        const json = await res.json().catch(() => null);
+        if (json) extractFromJsonPayload(json, map);
+      } catch {}
+    });
+
+    await page.goto(DIRECTORY_PAGE_URL, { waitUntil: "networkidle", timeout: 30000 }).catch(() => {});
+    await page.waitForTimeout(3000);
+
+    // Scrape rendered DOM for rows/cards with green/working indicators
+    const domUrls = await page.evaluate(() => {
+      const found = [];
+      const isGreenColor = (colorStr) => {
+        const m = (colorStr || "").match(/rgba?\((\d+),\s*(\d+),\s*(\d+)/);
+        if (!m) return false;
+        const r = Number(m[1]), g = Number(m[2]), b = Number(m[3]);
+        return g > 110 && g > r + 25 && g > b + 15;
+      };
+
+      const rows = document.querySelectorAll("tr, li, article, [class*='card'], [class*='row'], [class*='instance'], [class*='item']");
+      for (const row of rows) {
+        const text = (row.innerText || "").toLowerCase();
+        const cls = (row.className || "").toString().toLowerCase();
+
+        // Check if this row has a green badge/dot/text or "working"/"online" indicator
+        let hasGreen = /green|emerald|lime|success|working|online|ok/.test(cls);
+        if (!hasGreen) {
+          const badges = row.querySelectorAll("span, div, td, svg, i, p");
+          for (const el of badges) {
+            const c = (el.className || "").toString().toLowerCase();
+            if (/green|emerald|lime|success|up|ok/.test(c)) {
+              hasGreen = true;
+              break;
+            }
+            const style = window.getComputedStyle(el);
+            if (isGreenColor(style.backgroundColor) || isGreenColor(style.color)) {
+              hasGreen = true;
+              break;
+            }
+          }
+        }
+
+        // Skip rows explicitly marked red/down/offline if no green indicator
+        if (!hasGreen && /offline|down|error|fail|dead/.test(text)) continue;
+        if (!hasGreen) continue;
+
+        // Extract hrefs or plain domain strings from this green row
+        for (const a of row.querySelectorAll("a[href^='http']")) {
+          found.push(a.href);
+        }
+        const domainMatches = text.match(/https?:\/\/[a-z0-9.-]+\.[a-z]{2,}(?:\/[^\s]*)?/gi) || [];
+        for (const u of domainMatches) found.push(u);
+      }
+
+      // Fallback: if no rows matched, grab all external http links on the page
+      if (found.length === 0) {
+        for (const a of document.querySelectorAll("a[href^='http']")) {
+          found.push(a.href);
+        }
+      }
+      return [...new Set(found)];
+    });
+
+    for (const u of domUrls) {
+      addCandidateVariants(map, u);
+    }
+  } catch (err) {
+    console.log(`[1/3] Directory scrape warning: ${(err.message || "").slice(0, 120)}`);
+  } finally {
+    await browser?.close().catch(() => {});
+  }
+}
+
 async function discoverDirectoryCandidates() {
   const map = new Map();
   for (const s of SEED_INSTANCES) map.set(s.apiBase, s);
 
-  const directoryUrls = [
-    "https://cobalt.directory/api/working?type=api",
-    "https://instances.cobalt.best/instances.json",
-  ];
+  // 1) Scrape cobalt.directory/service#youtube (sniffs live JSON + green DOM rows)
+  await scrapeCobaltDirectory(map);
 
-  for (const dirUrl of directoryUrls) {
+  // 2) Expand any frontend domain into likely API hostnames if needed
+  const expanded = new Map(map);
+  for (const { apiBase, siteOrigin } of map.values()) {
     try {
-      const res = await fetch(dirUrl, {
-        headers: { Accept: "application/json", "User-Agent": "Mozilla/5.0" },
-        signal: AbortSignal.timeout(10000),
-      });
-      if (!res.ok) continue;
-      const data = await res.json();
-      const items = Array.isArray(data) ? data : data?.data || data?.instances || [];
-
-      for (const item of items) {
-        // Filter for YouTube-working instances when service status is provided
-        const yt = item?.services?.youtube;
-        if (yt === false || yt === "false" || yt === "down") continue;
-        if (item?.online === false) continue;
-
-        let rawApi = item?.api || item?.url || item?.domain;
-        if (!rawApi || typeof rawApi !== "string") continue;
-        if (!rawApi.startsWith("http")) rawApi = `https://${rawApi}`;
-        const apiBase = rawApi.replace(/\/+$/, "");
-
-        const frontend = item?.frontend || item?.frontEnd || item?.web || null;
-        if (!map.has(apiBase)) {
-          map.set(apiBase, {
-            apiBase,
-            siteOrigin: guessSiteOrigin(apiBase, frontend),
-          });
+      const host = new URL(apiBase).hostname;
+      if (!host.startsWith("api.") && !host.startsWith("cobalt-api.")) {
+        const apiGuess = `https://api.${host}`;
+        if (!expanded.has(apiGuess)) {
+          expanded.set(apiGuess, { apiBase: apiGuess, siteOrigin });
         }
       }
     } catch {}
   }
 
-  return [...map.values()];
+  return [...expanded.values()];
 }
 
-// Probe GET / on each candidate to verify it's alive, supports YouTube, and check Turnstile sitekey
+// Probe GET / on each candidate to verify it's a real Cobalt API that supports YouTube
 async function probeInstance(candidate) {
   try {
     const res = await fetch(`${candidate.apiBase}/`, {
       headers: { Accept: "application/json", "User-Agent": "Mozilla/5.0" },
-      signal: AbortSignal.timeout(8000),
+      signal: AbortSignal.timeout(7000),
     });
     if (!res.ok) return null;
     const info = await res.json();
     const cobalt = info?.cobalt;
     if (!cobalt) return null;
 
-    // If services list is present, ensure youtube is supported
     if (Array.isArray(cobalt.services) && !cobalt.services.includes("youtube")) {
       return null;
     }
@@ -121,11 +236,10 @@ async function probeInstance(candidate) {
 
 async function discoverLiveInstances() {
   const candidates = await discoverDirectoryCandidates();
-  console.log(`[1/3] Probing ${candidates.length} Cobalt directory candidates...`);
+  console.log(`[1/3] Probing ${candidates.length} discovered Cobalt candidates...`);
   const probed = await Promise.all(candidates.map(probeInstance));
   const live = probed.filter(Boolean);
 
-  // Deduplicate by apiBase, keeping meowing.de first
   const unique = [];
   const seen = new Set();
   for (const inst of live) {
@@ -133,6 +247,12 @@ async function discoverLiveInstances() {
       seen.add(inst.apiBase);
       unique.push(inst);
     }
+  }
+
+  for (const inst of unique) {
+    console.log(
+      `      • ${inst.apiBase} (${inst.open ? "OPEN" : "Turnstile"} | origin: ${inst.siteOrigin})`
+    );
   }
   return unique;
 }
@@ -364,7 +484,6 @@ function buildMinimalTurnstileHtml(sitekey) {
 </html>`;
 }
 
-// Track per-instance whether Render direct /session works or needs proxy-bound mode
 const forceProxyBoundSet = new Set();
 
 // ---- 7. Mint One Token for Target Cobalt Instance ----
