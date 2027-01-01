@@ -22,18 +22,16 @@ const ARTIFACT_DIR = path.join(process.cwd(), "debug-artifacts");
 
 process.on("unhandledRejection", (e) => console.error("Unhandled:", e?.message || e));
 
-const safeLog = (p) => (p ? p.replace(/:\/\/[^@]+@/, "://***@") : "DIRECT (no proxy)");
+const safeLog = (p) => p.replace(/:\/\/[^@]+@/, "://***@");
 
 // ---- 1. Fresh, Pre-Validated Free Proxy Feeds (SOCKS5 + HTTP) ----
 const FREE_PROXY_FEEDS = [
-  // Updated every 30 minutes (verified working)
   { proto: "socks5", url: "https://raw.githubusercontent.com/iplocate/free-proxy-list/main/protocols/socks5.txt" },
   { proto: "http",   url: "https://raw.githubusercontent.com/iplocate/free-proxy-list/main/protocols/https.txt" },
   { proto: "http",   url: "https://raw.githubusercontent.com/iplocate/free-proxy-list/main/protocols/http.txt" },
   { proto: "socks5", url: "https://raw.githubusercontent.com/proxmint/free-proxy-list/main/proxies/socks5.txt" },
   { proto: "http",   url: "https://raw.githubusercontent.com/proxmint/free-proxy-list/main/proxies/https.txt" },
   { proto: "http",   url: "https://raw.githubusercontent.com/proxmint/free-proxy-list/main/proxies/http.txt" },
-  // High-volume fallback lists
   { proto: "socks5", url: "https://raw.githubusercontent.com/monosans/proxy-list/main/proxies/socks5.txt" },
   { proto: "http",   url: "https://raw.githubusercontent.com/monosans/proxy-list/main/proxies/http.txt" },
   { proto: "socks5", url: "https://raw.githubusercontent.com/TheSpeedX/PROXY-List/master/socks5.txt" },
@@ -57,7 +55,6 @@ async function fetchAllFreeProxies() {
       } catch {}
     })
   );
-  // Put SOCKS5 first (much better HTTPS tunneling), shuffled within each group
   const all = [...set].sort(() => Math.random() - 0.5);
   const socks = all.filter((p) => p.startsWith("socks5://"));
   const http = all.filter((p) => !p.startsWith("socks5://"));
@@ -71,7 +68,7 @@ function makeAgent(proxyUrl) {
     : new HttpsProxyAgent(proxyUrl);
 }
 
-// ---- 2. Fast HTTPS Tunnel Scanner (tests against cobalt-api.meowing.de/) ----
+// ---- 2. Fast HTTPS Tunnel Scanner ----
 function testProxy(proxyUrl, timeoutMs = 5000) {
   return new Promise((resolve) => {
     const start = Date.now();
@@ -124,7 +121,6 @@ async function findWorkingProxies(proxiesToTest) {
 
 function parseProxyForChrome(proxyUrl) {
   const u = new URL(proxyUrl);
-  // Chrome expects socks5://host:port for SOCKS5, or host:port for HTTP
   const server = u.protocol.startsWith("socks")
     ? `${u.protocol}//${u.hostname}:${u.port}`
     : `${u.hostname}:${u.port}`;
@@ -205,7 +201,7 @@ async function clickTurnstile(page) {
   return false;
 }
 
-// ---- 5. Minimal Turnstile-Only Page on cobalt.meowing.de Origin ----
+// ---- 5. Minimal Turnstile Page (uses DOM dataset so Patchright's isolated world can read it) ----
 function buildMinimalTurnstileHtml(sitekey) {
   return `<!DOCTYPE html>
 <html>
@@ -217,14 +213,17 @@ function buildMinimalTurnstileHtml(sitekey) {
 <body style="margin:40px;background:#111;color:#fff;">
   <div id="ts"></div>
   <script>
-    window.__tsToken = null;
-    window.__tsError = null;
     function mount() {
       if (!window.turnstile) return setTimeout(mount, 100);
+      document.body.dataset.tsReady = "1";
       window.turnstile.render('#ts', {
         sitekey: '${sitekey}',
-        callback: function(token) { window.__tsToken = token; },
-        'error-callback': function(code) { window.__tsError = String(code || 'unknown'); }
+        callback: function(token) {
+          document.body.dataset.tsToken = token;
+        },
+        'error-callback': function(code) {
+          document.body.dataset.tsError = String(code || 'unknown');
+        }
       });
     }
     mount();
@@ -236,19 +235,18 @@ function buildMinimalTurnstileHtml(sitekey) {
 // ---- 6. Mint Turnstile Token + Cobalt JWT ----
 async function mintWithProxy(proxyUrl, sitekey) {
   console.log(`🔐 Launching headed Chrome via ${safeLog(proxyUrl)}`);
-  const launchOpts = {
+  const browser = await chromium.launch({
     headless: false,
     channel: "chrome",
+    proxy: parseProxyForChrome(proxyUrl),
     args: [
       "--no-sandbox",
       "--disable-dev-shm-usage",
       "--disable-blink-features=AutomationControlled",
       "--window-size=1280,720",
     ],
-  };
-  if (proxyUrl) launchOpts.proxy = parseProxyForChrome(proxyUrl);
+  });
 
-  const browser = await chromium.launch(launchOpts);
   const context = await browser.newContext({ viewport: { width: 1280, height: 720 } });
   const page = await context.newPage();
 
@@ -265,16 +263,25 @@ async function mintWithProxy(proxyUrl, sitekey) {
 
   try {
     await page.goto(SITE_URL, { waitUntil: "domcontentloaded", timeout: 15000 });
-    await page.waitForFunction(() => !!window.turnstile, { timeout: 20000 });
+    await page.waitForFunction(
+      () => document.body && document.body.dataset.tsReady === "1",
+      null,
+      { timeout: 20000 }
+    );
+    console.log(`🧩 Turnstile mounted on ${safeLog(proxyUrl)}`);
 
     const deadline = Date.now() + 28000;
     let clicks = 0;
 
     while (Date.now() < deadline) {
-      const state = await page.evaluate(() => ({
-        token: window.__tsToken || null,
-        error: window.__tsError || null,
-      }));
+      const state = await page.evaluate(() => {
+        const ds = document.body?.dataset || {};
+        const inp = document.querySelector('input[name="cf-turnstile-response"]');
+        return {
+          token: ds.tsToken || (inp && inp.value ? inp.value : null),
+          error: ds.tsError || null,
+        };
+      });
 
       if (state.error) {
         console.log(`⛔ Turnstile error ${state.error} on ${safeLog(proxyUrl)} — skipping fast.`);
@@ -375,14 +382,6 @@ async function run() {
     if (info?.cobalt?.turnstileSitekey) sitekey = info.cobalt.turnstileSitekey;
   } catch {}
   console.log(`[1/3] Live sitekey: ${sitekey}`);
-
-  // Fast direct attempt first
-  const directSession = await mintWithProxy(null, sitekey);
-  if (directSession) {
-    await pushToRender(directSession);
-    console.log("🎉 DONE: Fresh Cobalt JWT delivered to Render (direct).");
-    process.exit(0);
-  }
 
   const allFreeProxies = await fetchAllFreeProxies();
   console.log(`[2/3] Loaded ${allFreeProxies.length} unique free proxies (SOCKS5 prioritized).`);
