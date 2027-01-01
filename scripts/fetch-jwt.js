@@ -14,15 +14,14 @@ const RENDER_AUTH_URL = (
 ).trim();
 const RENDER_AUTH_SECRET = (process.env.RENDER_AUTH_SECRET || "").trim();
 
-const FREE_BATCH_SIZE = 200;
-const PROXY_TEST_CONCURRENCY = 80;
-const BROWSER_CONCURRENCY = 4;
+// Tuned for high throughput & zero gaps on GitHub Actions
+const FREE_BATCH_SIZE = 400;        // Scan 400 proxies per background round
+const PROXY_TEST_CONCURRENCY = 150; // Test 150 proxies at once
+const PROXY_TEST_TIMEOUT_MS = 3500; // Drop slow/dead proxies fast
+const MIN_QUEUE_SIZE = 20;          // Trigger background scan when queue < 20
+const BROWSER_WORKERS = 6;          // 6 independent continuous Chrome workers
 
-// Continuously mint & push fresh tokens for 10.5 minutes (overlaps smoothly with 10-min cron)
 const RUN_DURATION_MS = 10.5 * 60 * 1000;
-// Short breather between cycles (ms) so we don't spin tightly on errors
-const CYCLE_DELAY_MS = 2000;
-
 const ARTIFACT_DIR = path.join(process.cwd(), "debug-artifacts");
 
 process.on("unhandledRejection", (e) => console.error("Unhandled:", e?.message || e));
@@ -30,37 +29,59 @@ process.on("unhandledRejection", (e) => console.error("Unhandled:", e?.message |
 const safeLog = (p) => p.replace(/:\/\/[^@]+@/, "://***@");
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-// ---- 1. Fresh, Pre-Validated Free Proxy Feeds (SOCKS5 + HTTP) ----
+// ---- 1. High-Frequency Free Proxy Feeds (1m / 5m / 30m updated SOCKS5 prioritized) ----
 const FREE_PROXY_FEEDS = [
+  // Updated every 60s–5m
+  { proto: "socks5", url: "https://raw.githubusercontent.com/dpangestuw/Free-Proxy/refs/heads/main/socks5_proxies.txt" },
+  { proto: "socks5", url: "https://raw.githubusercontent.com/r00tee/Proxy-List/main/Socks5.txt" },
+  { proto: "http",   url: "https://raw.githubusercontent.com/r00tee/Proxy-List/main/Https.txt" },
+  { proto: "http",   url: "https://raw.githubusercontent.com/stormsia/proxy-list/main/http.txt" },
+  // Updated every 30m
   { proto: "socks5", url: "https://raw.githubusercontent.com/iplocate/free-proxy-list/main/protocols/socks5.txt" },
   { proto: "http",   url: "https://raw.githubusercontent.com/iplocate/free-proxy-list/main/protocols/https.txt" },
-  { proto: "http",   url: "https://raw.githubusercontent.com/iplocate/free-proxy-list/main/protocols/http.txt" },
   { proto: "socks5", url: "https://raw.githubusercontent.com/proxmint/free-proxy-list/main/proxies/socks5.txt" },
   { proto: "http",   url: "https://raw.githubusercontent.com/proxmint/free-proxy-list/main/proxies/https.txt" },
-  { proto: "http",   url: "https://raw.githubusercontent.com/proxmint/free-proxy-list/main/proxies/http.txt" },
+  // Large fallback pools
   { proto: "socks5", url: "https://raw.githubusercontent.com/monosans/proxy-list/main/proxies/socks5.txt" },
-  { proto: "http",   url: "https://raw.githubusercontent.com/monosans/proxy-list/main/proxies/http.txt" },
   { proto: "socks5", url: "https://raw.githubusercontent.com/TheSpeedX/PROXY-List/master/socks5.txt" },
-  { proto: "http",   url: "https://raw.githubusercontent.com/TheSpeedX/PROXY-List/master/http.txt" },
+  { proto: "http",   url: "https://raw.githubusercontent.com/monosans/proxy-list/main/proxies/http.txt" },
 ];
 
 async function fetchAllFreeProxies() {
   const set = new Set();
-  await Promise.all(
-    FREE_PROXY_FEEDS.map(async ({ proto, url }) => {
-      try {
-        const res = await fetch(url, { signal: AbortSignal.timeout(10000) });
-        if (!res.ok) return;
-        const text = await res.text();
-        for (let line of text.split(/\r?\n/)) {
-          line = line.trim();
-          if (!line || line.startsWith("#")) continue;
-          const match = line.match(/(\d{1,3}(?:\.\d{1,3}){3}:\d{2,5})/);
-          if (match) set.add(`${proto}://${match[1]}`);
+
+  // Also pull low-latency SOCKS5 proxies from stormsia's 60s JSON feed
+  const jsonTask = fetch("https://raw.githubusercontent.com/stormsia/proxy-list/main/data/proxies.json", {
+    signal: AbortSignal.timeout(10000),
+  })
+    .then((r) => (r.ok ? r.json() : []))
+    .then((list) => {
+      if (!Array.isArray(list)) return;
+      for (const p of list) {
+        if (p?.protocol === "socks5" && p?.url) {
+          const m = String(p.url).match(/(\d{1,3}(?:\.\d{1,3}){3}:\d{2,5})/);
+          if (m) set.add(`socks5://${m[1]}`);
         }
-      } catch {}
+      }
     })
-  );
+    .catch(() => {});
+
+  const txtTasks = FREE_PROXY_FEEDS.map(async ({ proto, url }) => {
+    try {
+      const res = await fetch(url, { signal: AbortSignal.timeout(10000) });
+      if (!res.ok) return;
+      const text = await res.text();
+      for (let line of text.split(/\r?\n/)) {
+        line = line.trim();
+        if (!line || line.startsWith("#")) continue;
+        const match = line.match(/(\d{1,3}(?:\.\d{1,3}){3}:\d{2,5})/);
+        if (match) set.add(`${proto}://${match[1]}`);
+      }
+    } catch {}
+  });
+
+  await Promise.all([jsonTask, ...txtTasks]);
+
   const all = [...set].sort(() => Math.random() - 0.5);
   const socks = all.filter((p) => p.startsWith("socks5://"));
   const http = all.filter((p) => !p.startsWith("socks5://"));
@@ -75,7 +96,7 @@ function makeAgent(proxyUrl) {
 }
 
 // ---- 2. Fast HTTPS Tunnel Scanner ----
-function testProxy(proxyUrl, timeoutMs = 5000) {
+function testProxy(proxyUrl, timeoutMs = PROXY_TEST_TIMEOUT_MS) {
   return new Promise((resolve) => {
     const start = Date.now();
     let settled = false;
@@ -114,11 +135,10 @@ function testProxy(proxyUrl, timeoutMs = 5000) {
 }
 
 async function findWorkingProxies(proxiesToTest) {
-  console.log(`🔎 Scanning ${proxiesToTest.length} proxies (HTTPS tunnel to cobalt-api.meowing.de)...`);
   const working = [];
   for (let i = 0; i < proxiesToTest.length; i += PROXY_TEST_CONCURRENCY) {
     const batch = proxiesToTest.slice(i, i + PROXY_TEST_CONCURRENCY);
-    const results = await Promise.all(batch.map((p) => testProxy(p, 5000)));
+    const results = await Promise.all(batch.map((p) => testProxy(p)));
     for (const r of results) if (r) working.push(r);
   }
   working.sort((a, b) => a.ms - b.ms);
@@ -151,7 +171,7 @@ function exchangeSessionViaProxy(turnstileToken, proxyUrl) {
       if (err) reject(err);
       else resolve(data);
     };
-    const timer = setTimeout(() => done(new Error("session exchange timeout")), 15000);
+    const timer = setTimeout(() => done(new Error("session exchange timeout")), 12000);
     try {
       req = https.request(
         {
@@ -174,9 +194,9 @@ function exchangeSessionViaProxy(turnstileToken, proxyUrl) {
             try {
               const json = JSON.parse(raw);
               if (res.statusCode === 200 && json.token) return done(null, json);
-              return done(new Error(`HTTP ${res.statusCode}: ${raw.slice(0, 200)}`));
+              return done(new Error(`HTTP ${res.statusCode}: ${raw.slice(0, 160)}`));
             } catch {
-              return done(new Error(`Non-JSON HTTP ${res.statusCode}: ${raw.slice(0, 200)}`));
+              return done(new Error(`Non-JSON HTTP ${res.statusCode}: ${raw.slice(0, 160)}`));
             }
           });
         }
@@ -199,13 +219,12 @@ async function pushToRender(payload) {
       "x-auth-secret": RENDER_AUTH_SECRET,
     },
     body: JSON.stringify(payload),
-    signal: AbortSignal.timeout(25000),
+    signal: AbortSignal.timeout(20000),
   });
   const text = await res.text();
   let json = {};
   try { json = JSON.parse(text); } catch {}
-  console.log(`🚀 Render response (HTTP ${res.status}): ${text.slice(0, 200)}`);
-  return { ok: res.ok, status: res.status, data: json };
+  return { ok: res.ok, status: res.status, data: json, text };
 }
 
 // ---- 5. Click Turnstile Checkbox if Interactive ----
@@ -218,7 +237,7 @@ async function clickTurnstile(page) {
       if (!box || box.width === 0) continue;
       const x = box.x + 28 + Math.random() * 8;
       const y = box.y + box.height / 2 + (Math.random() * 4 - 2);
-      await page.mouse.move(x, y, { steps: 10 });
+      await page.mouse.move(x, y, { steps: 8 });
       await page.mouse.click(x, y);
       return true;
     } catch {}
@@ -258,11 +277,10 @@ function buildMinimalTurnstileHtml(sitekey) {
 }
 
 let forceProxyBound = false;
+let totalDelivered = 0;
 
-// ---- 7. Mint One Token with One Proxy ----
-async function mintWithProxy(proxyUrl, sitekey, cycleState) {
-  if (cycleState.done) return null;
-  console.log(`🔐 Launching headed Chrome via ${safeLog(proxyUrl)}`);
+// ---- 7. Mint One Token with One Proxy (Fast-Fail Timeouts) ----
+async function mintWithProxy(workerId, proxyUrl, sitekey) {
   const browser = await chromium.launch({
     headless: false,
     channel: "chrome",
@@ -290,18 +308,17 @@ async function mintWithProxy(proxyUrl, sitekey, cycleState) {
   });
 
   try {
-    await page.goto(SITE_URL, { waitUntil: "domcontentloaded", timeout: 15000 });
+    await page.goto(SITE_URL, { waitUntil: "domcontentloaded", timeout: 12000 });
     await page.waitForFunction(
       () => document.body && document.body.dataset.tsReady === "1",
       null,
-      { timeout: 20000 }
+      { timeout: 12000 }
     );
-    console.log(`🧩 Turnstile mounted on ${safeLog(proxyUrl)}`);
 
-    const deadline = Date.now() + 28000;
+    const deadline = Date.now() + 18000;
     let clicks = 0;
 
-    while (Date.now() < deadline && !cycleState.done) {
+    while (Date.now() < deadline) {
       const state = await page.evaluate(() => {
         const ds = document.body?.dataset || {};
         const inp = document.querySelector('input[name="cf-turnstile-response"]');
@@ -312,32 +329,31 @@ async function mintWithProxy(proxyUrl, sitekey, cycleState) {
       });
 
       if (state.error) {
-        console.log(`⛔ Turnstile error ${state.error} on ${safeLog(proxyUrl)} — skipping.`);
-        return null;
+        console.log(`[W${workerId}] ⛔ Turnstile ${state.error} on ${safeLog(proxyUrl)}`);
+        return false;
       }
 
       if (state.token) {
-        if (cycleState.done) return null;
-        console.log(`✅ Turnstile token obtained via ${safeLog(proxyUrl)} (len=${state.token.length})`);
-
-        // Path A: Let Render exchange the Turnstile token from Render's own IP
         if (!forceProxyBound) {
           const push = await pushToRender({ turnstileToken: state.token });
           if (push.ok) {
-            cycleState.done = true;
-            return { proxyUrl, secondsLeft: Number(push.data?.secondsLeft || 115) };
+            totalDelivered++;
+            console.log(
+              `[W${workerId}] 🎉 Token #${totalDelivered} pushed via ${safeLog(proxyUrl)} ` +
+              `(ttl=${push.data?.secondsLeft || 118}s)`
+            );
+            return true;
           }
           if (push.data?.retryWithProxy) {
-            console.log("↪️ Render direct /session rejected — switching to proxy-bound JWT mode.");
+            console.log(`[W${workerId}] ↪️ Switching to proxy-bound JWT mode.`);
             forceProxyBound = true;
-            return null;
+            return false;
           }
-          throw new Error(`Render rejected auth: HTTP ${push.status}`);
+          console.log(`[W${workerId}] ⚠️ Render HTTP ${push.status}: ${push.text.slice(0, 120)}`);
+          return false;
         }
 
-        // Path B: Exchange via same proxy & send { token, exp, proxyUrl } to Render
         const session = await exchangeSessionViaProxy(state.token, proxyUrl);
-        console.log(`🎟️ Proxy-bound Cobalt JWT OK (ttl=${session.exp}s)`);
         const ttl = Number(session.exp || 115);
         const push = await pushToRender({
           token: session.token,
@@ -345,61 +361,31 @@ async function mintWithProxy(proxyUrl, sitekey, cycleState) {
           proxyUrl,
         });
         if (push.ok) {
-          cycleState.done = true;
-          return { proxyUrl, secondsLeft: Number(push.data?.secondsLeft || ttl) };
+          totalDelivered++;
+          console.log(
+            `[W${workerId}] 🎉 Token #${totalDelivered} pushed (proxy-bound) via ${safeLog(proxyUrl)}`
+          );
+          return true;
         }
-        throw new Error(`Render rejected proxy-bound JWT: HTTP ${push.status}`);
+        return false;
       }
 
-      if (clicks < 3) {
+      if (clicks < 2) {
         const clicked = await clickTurnstile(page);
         if (clicked) clicks++;
       }
-      await page.waitForTimeout(1200);
+      await page.waitForTimeout(900);
     }
 
-    console.log(`⏱️ Turnstile timed out on ${safeLog(proxyUrl)}`);
-    return null;
-  } catch (err) {
-    console.log(`⚠️ ${safeLog(proxyUrl)} failed: ${(err.message || "").slice(0, 120)}`);
-    return null;
+    return false;
+  } catch {
+    return false;
   } finally {
     await browser.close().catch(() => {});
   }
 }
 
-// ---- 8. Pull Fresh Proxies from `workingPool` Until One Token Is Delivered ----
-async function mintFromPool(workingPool, sitekey, concurrency = BROWSER_CONCURRENCY) {
-  const inFlight = new Set();
-  const cycleState = { done: false };
-  let result = null;
-
-  const launchNext = () => {
-    const proxyUrl = workingPool.shift();
-    if (!proxyUrl) return;
-    const p = mintWithProxy(proxyUrl, sitekey, cycleState)
-      .then((res) => {
-        if (res && !result) result = res;
-      })
-      .catch(() => null)
-      .finally(() => inFlight.delete(p));
-    inFlight.add(p);
-  };
-
-  while (!cycleState.done && (workingPool.length || inFlight.size)) {
-    while (inFlight.size < concurrency && workingPool.length && !cycleState.done) {
-      launchNext();
-    }
-    if (!inFlight.size) break;
-    await Promise.race([...inFlight]);
-    if (cycleState.done) break;
-  }
-
-  await Promise.allSettled([...inFlight]);
-  return result;
-}
-
-// ---- Main Continuous Non-Stop 10.5-Minute Loop (Fresh IP Every Token) ----
+// ---- Main: Background Proxy Scanner + 6 Independent Continuous Workers ----
 async function run() {
   const started = Date.now();
   const endTime = started + RUN_DURATION_MS;
@@ -417,46 +403,45 @@ async function run() {
   console.log(`[2/3] Loaded ${allFreeProxies.length} unique free proxies (SOCKS5 prioritized).`);
   if (allFreeProxies.length === 0) throw new Error("No free proxies fetched.");
 
+  const workingPool = [];
   let offset = 0;
-  let round = 1;
-  let totalDelivered = 0;
-  const workingPool = []; // Queue of verified working proxies not yet used
+  let scanRound = 1;
 
-  while (Date.now() < endTime) {
-    // Refill the working proxy queue whenever it runs empty
-    while (workingPool.length === 0 && Date.now() < endTime) {
-      if (offset >= allFreeProxies.length) offset = 0;
-      const chunk = allFreeProxies.slice(offset, offset + FREE_BATCH_SIZE);
-      offset += FREE_BATCH_SIZE;
+  // Background producer: keeps workingPool stocked so browsers NEVER pause to scan
+  const scannerLoop = (async () => {
+    while (Date.now() < endTime) {
+      if (workingPool.length < MIN_QUEUE_SIZE) {
+        if (offset >= allFreeProxies.length) offset = 0;
+        const chunk = allFreeProxies.slice(offset, offset + FREE_BATCH_SIZE);
+        offset += FREE_BATCH_SIZE;
 
-      console.log(
-        `\n🔄 Round ${round++}: scanning ${chunk.length} fresh proxies (${allFreeProxies.length - offset} remaining)...`
-      );
-      const found = await findWorkingProxies(chunk);
-      console.log(`✅ Found ${found.length} working HTTPS proxies.`);
-      workingPool.push(...found);
-    }
-
-    if (Date.now() >= endTime) break;
-
-    // Immediately mint the next token using fresh IP(s) from the queue — no 80s sleep
-    console.log(
-      `\n⚡ Cycle ${totalDelivered + 1}: minting with fresh IP (${workingPool.length} queued, ` +
-      `${Math.max(0, Math.round((endTime - Date.now()) / 1000))}s left in run)...`
-    );
-    const delivered = await mintFromPool(workingPool, sitekey, BROWSER_CONCURRENCY);
-
-    if (delivered) {
-      totalDelivered++;
-      console.log(
-        `🎉 Token #${totalDelivered} pushed via ${safeLog(delivered.proxyUrl)} ` +
-        `(ttl=${delivered.secondsLeft}s). Immediately rotating to next IP...`
-      );
-      if (Date.now() + CYCLE_DELAY_MS < endTime) {
-        await sleep(CYCLE_DELAY_MS);
+        const r = scanRound++;
+        console.log(`🔎 [Scanner #${r}] Testing ${chunk.length} proxies (queue: ${workingPool.length})...`);
+        const found = await findWorkingProxies(chunk);
+        workingPool.push(...found);
+        console.log(`✅ [Scanner #${r}] +${found.length} working proxies (queue now: ${workingPool.length})`);
+      } else {
+        await sleep(1000);
       }
     }
-  }
+  })();
+
+  // 6 continuous independent workers: grab next proxy -> mint -> push -> repeat
+  const workers = Array.from({ length: BROWSER_WORKERS }, (_, idx) => {
+    const workerId = idx + 1;
+    return (async () => {
+      while (Date.now() < endTime) {
+        const proxyUrl = workingPool.shift();
+        if (!proxyUrl) {
+          await sleep(400);
+          continue;
+        }
+        await mintWithProxy(workerId, proxyUrl, sitekey);
+      }
+    })();
+  });
+
+  await Promise.all([scannerLoop, ...workers]);
 
   if (totalDelivered === 0) {
     fs.mkdirSync(ARTIFACT_DIR, { recursive: true });
