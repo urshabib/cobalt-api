@@ -19,40 +19,167 @@ const RUN_DURATION_MS = 10.5 * 60 * 1000;
 const CYCLE_DELAY_MS = 1500;
 const ARTIFACT_DIR = path.join(process.cwd(), "debug-artifacts");
 
-// Guaranteed fallback seed
+// Verified fallback seeds (used in addition to live cobalt.directory results)
 const SEED_INSTANCES = [
   { apiBase: "https://cobalt-api.meowing.de", siteOrigin: "https://cobalt.meowing.de" },
+  { apiBase: "https://nuko-c.meowing.de", siteOrigin: "https://cobalt.meowing.de" },
+  { apiBase: "https://cobalt-alpha.canine.tools", siteOrigin: "https://cobalt.canine.tools" },
+  { apiBase: "https://cobalt-omega.canine.tools", siteOrigin: "https://cobalt.canine.tools" },
+  { apiBase: "https://download.cloudwaddie.com", siteOrigin: "https://cobalt.cloudwaddie.com" },
+  { apiBase: "https://grapefruit.clxxped.lol", siteOrigin: "https://cobalt.clxxped.lol" },
+  { apiBase: "https://api-cobalt.eversiege.network", siteOrigin: "https://cobalt.eversiege.network" },
+  { apiBase: "https://api.cobalt.rpkiinval.id", siteOrigin: "https://cobalt.rpkiinval.id" },
+  { apiBase: "https://cobalt-api.wbreiler.com", siteOrigin: "https://cobalt.wbreiler.com" },
+  { apiBase: "https://api.qwkuns.me", siteOrigin: "https://qwkuns.me" },
 ];
 
 process.on("unhandledRejection", (e) => console.error("Unhandled:", e?.message || e));
 
-const safeLog = (p) => p.replace(/:\/\/[^@]+@/, "://***@");
+const safeLog = (p) => (p ? p.replace(/:\/\/[^@]+@/, "://***@") : "DIRECT");
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-// ---- 1. Scrape Working YouTube Instances from cobalt.directory (exact table scraper) ----
-async function scrapeWorkingInstances() {
-  console.log(`[1/3] Scraping ${DIRECTORY_PAGE_URL} for ✅ working YouTube instances...`);
-  const browser = await chromium.launch({
+// ---- 1. Free Proxy Feeds (SOCKS5 + HTTP) ----
+const FREE_PROXY_FEEDS = [
+  { proto: "socks5", url: "https://raw.githubusercontent.com/iplocate/free-proxy-list/main/protocols/socks5.txt" },
+  { proto: "http",   url: "https://raw.githubusercontent.com/iplocate/free-proxy-list/main/protocols/https.txt" },
+  { proto: "http",   url: "https://raw.githubusercontent.com/iplocate/free-proxy-list/main/protocols/http.txt" },
+  { proto: "socks5", url: "https://raw.githubusercontent.com/proxmint/free-proxy-list/main/proxies/socks5.txt" },
+  { proto: "http",   url: "https://raw.githubusercontent.com/proxmint/free-proxy-list/main/proxies/https.txt" },
+  { proto: "http",   url: "https://raw.githubusercontent.com/proxmint/free-proxy-list/main/proxies/http.txt" },
+  { proto: "socks5", url: "https://raw.githubusercontent.com/monosans/proxy-list/main/proxies/socks5.txt" },
+  { proto: "http",   url: "https://raw.githubusercontent.com/monosans/proxy-list/main/proxies/http.txt" },
+  { proto: "socks5", url: "https://raw.githubusercontent.com/TheSpeedX/PROXY-List/master/socks5.txt" },
+  { proto: "http",   url: "https://raw.githubusercontent.com/TheSpeedX/PROXY-List/master/http.txt" },
+];
+
+async function fetchAllFreeProxies() {
+  const set = new Set();
+  await Promise.all(
+    FREE_PROXY_FEEDS.map(async ({ proto, url }) => {
+      try {
+        const res = await fetch(url, { signal: AbortSignal.timeout(10000) });
+        if (!res.ok) return;
+        const text = await res.text();
+        for (let line of text.split(/\r?\n/)) {
+          line = line.trim();
+          if (!line || line.startsWith("#")) continue;
+          const match = line.match(/(\d{1,3}(?:\.\d{1,3}){3}:\d{2,5})/);
+          if (match) set.add(`${proto}://${match[1]}`);
+        }
+      } catch {}
+    })
+  );
+  const all = [...set].sort(() => Math.random() - 0.5);
+  const socks = all.filter((p) => p.startsWith("socks5://"));
+  const http = all.filter((p) => !p.startsWith("socks5://"));
+  return [...socks, ...http];
+}
+
+function makeAgent(proxyUrl) {
+  if (!proxyUrl) return undefined;
+  return proxyUrl.startsWith("socks")
+    ? new SocksProxyAgent(proxyUrl)
+    : new HttpsProxyAgent(proxyUrl);
+}
+
+function parseProxyForChrome(proxyUrl) {
+  const u = new URL(proxyUrl);
+  const server = u.protocol.startsWith("socks")
+    ? `${u.protocol}//${u.hostname}:${u.port}`
+    : `${u.hostname}:${u.port}`;
+  const cfg = { server };
+  if (u.username) cfg.username = decodeURIComponent(u.username);
+  if (u.password) cfg.password = decodeURIComponent(u.password);
+  return cfg;
+}
+
+// ---- 2. Fast HTTPS Tunnel Scanner ----
+function testProxy(proxyUrl, testHost, timeoutMs = 5000) {
+  return new Promise((resolve) => {
+    const start = Date.now();
+    let settled = false;
+    const agent = makeAgent(proxyUrl);
+    let req;
+    const done = (result) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      try { req?.destroy(); } catch {}
+      try { agent?.destroy?.(); } catch {}
+      resolve(result);
+    };
+    const timer = setTimeout(() => done(null), timeoutMs);
+    try {
+      req = https.request(
+        {
+          hostname: testHost,
+          port: 443,
+          path: "/",
+          method: "GET",
+          headers: { Accept: "application/json", "User-Agent": "Mozilla/5.0" },
+          agent,
+        },
+        (res) => {
+          res.resume();
+          done(res.statusCode >= 200 && res.statusCode < 400 ? { proxyUrl, ms: Date.now() - start } : null);
+        }
+      );
+      req.on("error", () => done(null));
+      req.end();
+    } catch {
+      done(null);
+    }
+  });
+}
+
+async function findWorkingProxies(proxiesToTest, testHost) {
+  console.log(`🔎 Scanning ${proxiesToTest.length} proxies (HTTPS tunnel to ${testHost})...`);
+  const working = [];
+  for (let i = 0; i < proxiesToTest.length; i += PROXY_TEST_CONCURRENCY) {
+    const batch = proxiesToTest.slice(i, i + PROXY_TEST_CONCURRENCY);
+    const results = await Promise.all(batch.map((p) => testProxy(p, testHost, 5000)));
+    for (const r of results) if (r) working.push(r);
+  }
+  working.sort((a, b) => a.ms - b.ms);
+  return working.map((w) => w.proxyUrl);
+}
+
+// ---- 3. Scrape Working YouTube Instances from cobalt.directory (Direct or via Proxy) ----
+async function scrapeWorkingInstancesOnce(proxyUrl = null) {
+  console.log(`[1/3] Scraping ${DIRECTORY_PAGE_URL} via ${safeLog(proxyUrl)}...`);
+  const launchOpts = {
     headless: false,
     channel: "chrome",
-    args: ["--no-sandbox", "--disable-dev-shm-usage", "--window-size=1280,720"],
-  });
+    args: [
+      "--no-sandbox",
+      "--disable-dev-shm-usage",
+      "--disable-blink-features=AutomationControlled",
+      "--window-size=1280,720",
+    ],
+  };
+  if (proxyUrl) launchOpts.proxy = parseProxyForChrome(proxyUrl);
 
+  const browser = await chromium.launch(launchOpts);
   try {
-    const page = await browser.newPage();
+    const context = await browser.newContext({ viewport: { width: 1280, height: 720 } });
+    const page = await context.newPage();
+
     await page.goto(DIRECTORY_PAGE_URL, {
       waitUntil: "domcontentloaded",
-      timeout: 60000,
+      timeout: 35000,
     });
+
+    // Wait for page content / table to hydrate
+    await page.waitForSelector("table tr td", { timeout: 15000 }).catch(() => {});
 
     // Select YouTube if the page hasn't selected it automatically
     const youtube = page.getByText("YouTube", { exact: true });
     if (await youtube.count()) {
-      await youtube.first().click();
+      await youtube.first().click().catch(() => {});
+      await page.waitForTimeout(2500);
+    } else {
+      await page.waitForTimeout(2000);
     }
-
-    // Wait for the rendered status table
-    await page.waitForTimeout(2000);
 
     const results = await page.evaluate(() => {
       const output = [];
@@ -106,17 +233,21 @@ async function scrapeWorkingInstances() {
       return output;
     });
 
-    console.log(`[1/3] Scraped ${results.length} ✅ working instances from cobalt.directory.`);
+    if (results.length === 0) {
+      const title = await page.title().catch(() => "");
+      console.log(`      0 rows found via ${safeLog(proxyUrl)} (page title: "${title}")`);
+    } else {
+      console.log(`✅ Scraped ${results.length} ✅ working instances via ${safeLog(proxyUrl)}.`);
+    }
     return results;
   } catch (err) {
-    console.log(`[1/3] Directory scraper error: ${(err.message || "").slice(0, 140)}`);
+    console.log(`⚠️ Directory scrape via ${safeLog(proxyUrl)} failed: ${(err.message || "").slice(0, 110)}`);
     return [];
   } finally {
     await browser.close().catch(() => {});
   }
 }
 
-// Probe GET / on each scraped API to confirm it responds and check its Turnstile sitekey
 async function probeInstance(candidate) {
   try {
     const res = await fetch(`${candidate.apiBase}/`, {
@@ -143,22 +274,31 @@ async function probeInstance(candidate) {
   }
 }
 
-async function discoverLiveInstances() {
+async function discoverLiveInstances(allFreeProxies) {
   const map = new Map();
 
-  // 1) Add scraped working instances first
-  const scraped = await scrapeWorkingInstances();
+  // 1) Try direct scrape first
+  let scraped = await scrapeWorkingInstancesOnce(null);
+
+  // 2) If direct returned 0 (Azure IP blocked/challenged), scrape via working proxies
+  if (scraped.length === 0 && allFreeProxies.length > 0) {
+    console.log("[1/3] Direct scrape returned 0 — scanning proxies to scrape cobalt.directory...");
+    const dirProxies = await findWorkingProxies(allFreeProxies.slice(0, 200), "cobalt.directory");
+    for (const p of dirProxies.slice(0, 5)) {
+      scraped = await scrapeWorkingInstancesOnce(p);
+      if (scraped.length > 0) break;
+    }
+  }
+
   for (const item of scraped) {
     try {
       const apiBase = new URL(item.api).origin;
       const siteOrigin = new URL(item.frontend).origin;
-      if (!map.has(apiBase)) {
-        map.set(apiBase, { apiBase, siteOrigin });
-      }
+      if (!map.has(apiBase)) map.set(apiBase, { apiBase, siteOrigin });
     } catch {}
   }
 
-  // 2) Ensure seed instance is always included as fallback
+  // 3) Merge verified fallback seeds so we always have working APIs even if directory is down
   for (const s of SEED_INSTANCES) {
     if (!map.has(s.apiBase)) map.set(s.apiBase, s);
   }
@@ -176,113 +316,7 @@ async function discoverLiveInstances() {
   return live;
 }
 
-// ---- 2. Free Proxy Feeds (SOCKS5 + HTTP) ----
-const FREE_PROXY_FEEDS = [
-  { proto: "socks5", url: "https://raw.githubusercontent.com/iplocate/free-proxy-list/main/protocols/socks5.txt" },
-  { proto: "http",   url: "https://raw.githubusercontent.com/iplocate/free-proxy-list/main/protocols/https.txt" },
-  { proto: "http",   url: "https://raw.githubusercontent.com/iplocate/free-proxy-list/main/protocols/http.txt" },
-  { proto: "socks5", url: "https://raw.githubusercontent.com/proxmint/free-proxy-list/main/proxies/socks5.txt" },
-  { proto: "http",   url: "https://raw.githubusercontent.com/proxmint/free-proxy-list/main/proxies/https.txt" },
-  { proto: "http",   url: "https://raw.githubusercontent.com/proxmint/free-proxy-list/main/proxies/http.txt" },
-  { proto: "socks5", url: "https://raw.githubusercontent.com/monosans/proxy-list/main/proxies/socks5.txt" },
-  { proto: "http",   url: "https://raw.githubusercontent.com/monosans/proxy-list/main/proxies/http.txt" },
-  { proto: "socks5", url: "https://raw.githubusercontent.com/TheSpeedX/PROXY-List/master/socks5.txt" },
-  { proto: "http",   url: "https://raw.githubusercontent.com/TheSpeedX/PROXY-List/master/http.txt" },
-];
-
-async function fetchAllFreeProxies() {
-  const set = new Set();
-  await Promise.all(
-    FREE_PROXY_FEEDS.map(async ({ proto, url }) => {
-      try {
-        const res = await fetch(url, { signal: AbortSignal.timeout(10000) });
-        if (!res.ok) return;
-        const text = await res.text();
-        for (let line of text.split(/\r?\n/)) {
-          line = line.trim();
-          if (!line || line.startsWith("#")) continue;
-          const match = line.match(/(\d{1,3}(?:\.\d{1,3}){3}:\d{2,5})/);
-          if (match) set.add(`${proto}://${match[1]}`);
-        }
-      } catch {}
-    })
-  );
-  const all = [...set].sort(() => Math.random() - 0.5);
-  const socks = all.filter((p) => p.startsWith("socks5://"));
-  const http = all.filter((p) => !p.startsWith("socks5://"));
-  return [...socks, ...http];
-}
-
-function makeAgent(proxyUrl) {
-  if (!proxyUrl) return undefined;
-  return proxyUrl.startsWith("socks")
-    ? new SocksProxyAgent(proxyUrl)
-    : new HttpsProxyAgent(proxyUrl);
-}
-
-// ---- 3. Fast HTTPS Tunnel Scanner ----
-function testProxy(proxyUrl, testHost, timeoutMs = 5000) {
-  return new Promise((resolve) => {
-    const start = Date.now();
-    let settled = false;
-    const agent = makeAgent(proxyUrl);
-    let req;
-    const done = (result) => {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      try { req?.destroy(); } catch {}
-      try { agent?.destroy?.(); } catch {}
-      resolve(result);
-    };
-    const timer = setTimeout(() => done(null), timeoutMs);
-    try {
-      req = https.request(
-        {
-          hostname: testHost,
-          port: 443,
-          path: "/",
-          method: "GET",
-          headers: { Accept: "application/json", "User-Agent": "Mozilla/5.0" },
-          agent,
-        },
-        (res) => {
-          res.resume();
-          done(res.statusCode === 200 ? { proxyUrl, ms: Date.now() - start } : null);
-        }
-      );
-      req.on("error", () => done(null));
-      req.end();
-    } catch {
-      done(null);
-    }
-  });
-}
-
-async function findWorkingProxies(proxiesToTest, testHost) {
-  console.log(`🔎 Scanning ${proxiesToTest.length} proxies (HTTPS tunnel to ${testHost})...`);
-  const working = [];
-  for (let i = 0; i < proxiesToTest.length; i += PROXY_TEST_CONCURRENCY) {
-    const batch = proxiesToTest.slice(i, i + PROXY_TEST_CONCURRENCY);
-    const results = await Promise.all(batch.map((p) => testProxy(p, testHost, 5000)));
-    for (const r of results) if (r) working.push(r);
-  }
-  working.sort((a, b) => a.ms - b.ms);
-  return working.map((w) => w.proxyUrl);
-}
-
-function parseProxyForChrome(proxyUrl) {
-  const u = new URL(proxyUrl);
-  const server = u.protocol.startsWith("socks")
-    ? `${u.protocol}//${u.hostname}:${u.port}`
-    : `${u.hostname}:${u.port}`;
-  const cfg = { server };
-  if (u.username) cfg.username = decodeURIComponent(u.username);
-  if (u.password) cfg.password = decodeURIComponent(u.password);
-  return cfg;
-}
-
-// ---- 4. Fallback: Exchange Turnstile Token via Same Proxy for Any Cobalt API ----
+// ---- 4. Fallback: Exchange Turnstile Token via Same Proxy ----
 function exchangeSessionViaProxy(apiBase, turnstileToken, proxyUrl) {
   return new Promise((resolve, reject) => {
     const u = new URL(apiBase);
@@ -548,7 +582,11 @@ async function run() {
   const started = Date.now();
   const endTime = started + RUN_DURATION_MS;
 
-  const liveInstances = await discoverLiveInstances();
+  // Load proxies first so the directory scraper can use them if direct fails
+  const allFreeProxies = await fetchAllFreeProxies();
+  console.log(`[0/3] Loaded ${allFreeProxies.length} unique free proxies (SOCKS5 prioritized).`);
+
+  const liveInstances = await discoverLiveInstances(allFreeProxies);
   if (liveInstances.length === 0) {
     throw new Error("No live Cobalt instances responded to GET /.");
   }
@@ -557,7 +595,7 @@ async function run() {
   const turnstileInstances = liveInstances.filter((i) => !i.open);
 
   console.log(
-    `[1/3] Found ${liveInstances.length} live YouTube Cobalt APIs ` +
+    `[2/3] Found ${liveInstances.length} live YouTube Cobalt APIs ` +
     `(${openInstances.length} open, ${turnstileInstances.length} Turnstile-protected).`
   );
 
@@ -573,12 +611,10 @@ async function run() {
     process.exit(0);
   }
 
-  const allFreeProxies = await fetchAllFreeProxies();
-  console.log(`[2/3] Loaded ${allFreeProxies.length} unique free proxies (SOCKS5 prioritized).`);
   if (allFreeProxies.length === 0) throw new Error("No free proxies fetched.");
 
   const testHost = new URL(turnstileInstances[0].apiBase).hostname;
-  let offset = 0;
+  let offset = 200; // Skip first 200 if already used for directory scan
   let round = 1;
   let instanceIdx = 0;
   const workingPool = [];
