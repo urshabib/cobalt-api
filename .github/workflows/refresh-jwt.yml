@@ -2,7 +2,7 @@ name: Refresh Cobalt JWT
 
 on:
   
-  workflow_dispatch:
+  workflow_dispatch: null
 
 # No concurrency block — allows brief overlap between 10-min runs so Render never loses a token
 
