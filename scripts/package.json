@@ -7,6 +7,7 @@
   },
   "dependencies": {
     "https-proxy-agent": "^7.0.6",
-    "patchright": "^1.51.0"
+    "patchright": "^1.51.0",
+    "socks-proxy-agent": "^8.0.5"
   }
 }
