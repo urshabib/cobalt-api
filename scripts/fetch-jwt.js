@@ -130,8 +130,8 @@ function parseProxyForChrome(proxyUrl) {
   return cfg;
 }
 
-// ---- 3. Exchange Turnstile Token for Cobalt Session JWT ----
-function exchangeSession(turnstileToken, proxyUrl) {
+// ---- 3. Fallback: Exchange Turnstile Token via Same Proxy ----
+function exchangeSessionViaProxy(turnstileToken, proxyUrl) {
   return new Promise((resolve, reject) => {
     const agent = makeAgent(proxyUrl);
     let settled = false;
@@ -183,7 +183,26 @@ function exchangeSession(turnstileToken, proxyUrl) {
   });
 }
 
-// ---- 4. Click Turnstile Checkbox if Interactive ----
+// ---- 4. Push to Render ----
+async function pushToRender(payload) {
+  if (!RENDER_AUTH_SECRET) throw new Error("RENDER_AUTH_SECRET is missing.");
+  const res = await fetch(RENDER_AUTH_URL, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      "x-auth-secret": RENDER_AUTH_SECRET,
+    },
+    body: JSON.stringify(payload),
+    signal: AbortSignal.timeout(25000),
+  });
+  const text = await res.text();
+  let json = {};
+  try { json = JSON.parse(text); } catch {}
+  console.log(`🚀 Render response (HTTP ${res.status}): ${text.slice(0, 200)}`);
+  return { ok: res.ok, status: res.status, data: json };
+}
+
+// ---- 5. Click Turnstile Checkbox if Interactive ----
 async function clickTurnstile(page) {
   for (const frame of page.frames()) {
     if (!frame.url().includes("challenges.cloudflare.com")) continue;
@@ -201,7 +220,7 @@ async function clickTurnstile(page) {
   return false;
 }
 
-// ---- 5. Minimal Turnstile Page (uses DOM dataset so Patchright's isolated world can read it) ----
+// ---- 6. Minimal Turnstile Page ----
 function buildMinimalTurnstileHtml(sitekey) {
   return `<!DOCTYPE html>
 <html>
@@ -232,8 +251,13 @@ function buildMinimalTurnstileHtml(sitekey) {
 </html>`;
 }
 
-// ---- 6. Mint Turnstile Token + Cobalt JWT ----
+// If Render rejects direct /session (IP-checked Turnstile), flip to proxy-bound mode for the next token
+let forceProxyBound = false;
+let delivered = false;
+
+// ---- 7. Mint Turnstile Token & Deliver to Render ----
 async function mintWithProxy(proxyUrl, sitekey) {
+  if (delivered) return false;
   console.log(`🔐 Launching headed Chrome via ${safeLog(proxyUrl)}`);
   const browser = await chromium.launch({
     headless: false,
@@ -273,7 +297,7 @@ async function mintWithProxy(proxyUrl, sitekey) {
     const deadline = Date.now() + 28000;
     let clicks = 0;
 
-    while (Date.now() < deadline) {
+    while (Date.now() < deadline && !delivered) {
       const state = await page.evaluate(() => {
         const ds = document.body?.dataset || {};
         const inp = document.querySelector('input[name="cf-turnstile-response"]');
@@ -284,28 +308,42 @@ async function mintWithProxy(proxyUrl, sitekey) {
       });
 
       if (state.error) {
-        console.log(`⛔ Turnstile error ${state.error} on ${safeLog(proxyUrl)} — skipping fast.`);
-        return null;
+        console.log(`⛔ Turnstile error ${state.error} on ${safeLog(proxyUrl)} — skipping.`);
+        return false;
       }
 
       if (state.token) {
+        if (delivered) return true;
         console.log(`✅ Turnstile token obtained via ${safeLog(proxyUrl)} (len=${state.token.length})`);
-        try {
-          const session = await exchangeSession(state.token, proxyUrl);
-          console.log(`🎟️ Cobalt JWT OK (ttl=${session.exp}s)`);
-          return {
-            token: session.token,
-            exp: Math.floor(Date.now() / 1000) + Number(session.exp || 120),
-          };
-        } catch (exErr) {
-          console.log(`⚠️ Proxy /session failed (${exErr.message}), retrying /session direct...`);
-          const directSession = await exchangeSession(state.token, null);
-          console.log(`🎟️ Cobalt JWT OK via direct (ttl=${directSession.exp}s)`);
-          return {
-            token: directSession.token,
-            exp: Math.floor(Date.now() / 1000) + Number(directSession.exp || 120),
-          };
+
+        // Path A: Let Render exchange the Turnstile token from Render's own IP
+        if (!forceProxyBound) {
+          const push = await pushToRender({ turnstileToken: state.token });
+          if (push.ok) {
+            delivered = true;
+            return true;
+          }
+          if (push.data?.retryWithProxy) {
+            console.log("↪️ Render direct /session rejected — switching to proxy-bound JWT mode.");
+            forceProxyBound = true;
+            return false;
+          }
+          throw new Error(`Render rejected auth: HTTP ${push.status}`);
         }
+
+        // Path B: Exchange via same proxy & send { token, exp, proxyUrl } to Render
+        const session = await exchangeSessionViaProxy(state.token, proxyUrl);
+        console.log(`🎟️ Proxy-bound Cobalt JWT OK (ttl=${session.exp}s)`);
+        const push = await pushToRender({
+          token: session.token,
+          exp: Math.floor(Date.now() / 1000) + Number(session.exp || 120),
+          proxyUrl,
+        });
+        if (push.ok) {
+          delivered = true;
+          return true;
+        }
+        throw new Error(`Render rejected proxy-bound JWT: HTTP ${push.status}`);
       }
 
       if (clicks < 3) {
@@ -316,58 +354,36 @@ async function mintWithProxy(proxyUrl, sitekey) {
     }
 
     console.log(`⏱️ Turnstile timed out on ${safeLog(proxyUrl)}`);
-    return null;
+    return false;
   } catch (err) {
-    console.log(`⚠️ ${safeLog(proxyUrl)} failed: ${(err.message || "").slice(0, 110)}`);
-    return null;
+    console.log(`⚠️ ${safeLog(proxyUrl)} failed: ${(err.message || "").slice(0, 120)}`);
+    return false;
   } finally {
     await browser.close().catch(() => {});
   }
 }
 
-// ---- 7. Parallel Browser Pool ----
+// ---- 8. Parallel Browser Pool ----
 async function mintInBatch(proxies, sitekey, concurrency = BROWSER_CONCURRENCY) {
   const queue = proxies.slice();
   const inFlight = new Set();
-  let winner = null;
 
   const launchNext = () => {
     const proxyUrl = queue.shift();
     if (!proxyUrl) return;
     const p = mintWithProxy(proxyUrl, sitekey)
-      .then((res) => {
-        if (res && !winner) winner = res;
-      })
-      .catch(() => null)
+      .catch(() => false)
       .finally(() => inFlight.delete(p));
     inFlight.add(p);
   };
 
-  while (!winner && (queue.length || inFlight.size)) {
-    while (inFlight.size < concurrency && queue.length && !winner) launchNext();
+  while (!delivered && (queue.length || inFlight.size)) {
+    while (inFlight.size < concurrency && queue.length && !delivered) launchNext();
     if (!inFlight.size) break;
     await Promise.race([...inFlight]);
-    if (winner) break;
+    if (delivered) break;
   }
-  return winner;
-}
-
-// ---- 8. Push JWT to Render ----
-async function pushToRender(session) {
-  if (!RENDER_AUTH_SECRET) throw new Error("RENDER_AUTH_SECRET is missing.");
-  console.log(`\n🚀 Pushing JWT to ${RENDER_AUTH_URL}...`);
-  const res = await fetch(RENDER_AUTH_URL, {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      "x-auth-secret": RENDER_AUTH_SECRET,
-    },
-    body: JSON.stringify({ token: session.token, exp: session.exp }),
-    signal: AbortSignal.timeout(20000),
-  });
-  const text = await res.text();
-  console.log(`🚀 Render response (HTTP ${res.status}): ${text.slice(0, 200)}`);
-  if (!res.ok) throw new Error(`Render rejected JWT: HTTP ${res.status}`);
+  return delivered;
 }
 
 // ---- Main ----
@@ -402,10 +418,9 @@ async function run() {
 
     if (workingProxies.length === 0) continue;
 
-    const session = await mintInBatch(workingProxies, sitekey, BROWSER_CONCURRENCY);
-    if (session) {
-      await pushToRender(session);
-      console.log("🎉 DONE: Fresh Cobalt JWT delivered to Render.");
+    const ok = await mintInBatch(workingProxies, sitekey, BROWSER_CONCURRENCY);
+    if (ok) {
+      console.log("🎉 DONE: Fresh Cobalt JWT active on Render.");
       process.exit(0);
     }
   }
