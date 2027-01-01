@@ -18,10 +18,10 @@ const FREE_BATCH_SIZE = 200;
 const PROXY_TEST_CONCURRENCY = 80;
 const BROWSER_CONCURRENCY = 4;
 
-// Keep refreshing for 10.5 minutes so it overlaps smoothly with the next 10-min cron
+// Continuously mint & push fresh tokens for 10.5 minutes (overlaps smoothly with 10-min cron)
 const RUN_DURATION_MS = 10.5 * 60 * 1000;
-// Start minting the next token ~35s before the current 118s JWT expires
-const REFRESH_BUFFER_SEC = 35;
+// Short breather between cycles (ms) so we don't spin tightly on errors
+const CYCLE_DELAY_MS = 2000;
 
 const ARTIFACT_DIR = path.join(process.cwd(), "debug-artifacts");
 
@@ -257,11 +257,9 @@ function buildMinimalTurnstileHtml(sitekey) {
 </html>`;
 }
 
-// Shared state across the 10.5-minute run
 let forceProxyBound = false;
-const goodProxies = new Set(); // Remember proxies that already solved Turnstile
 
-// ---- 7. Mint One Token with One Proxy (Scoped to `cycleState`) ----
+// ---- 7. Mint One Token with One Proxy ----
 async function mintWithProxy(proxyUrl, sitekey, cycleState) {
   if (cycleState.done) return null;
   console.log(`🔐 Launching headed Chrome via ${safeLog(proxyUrl)}`);
@@ -315,21 +313,19 @@ async function mintWithProxy(proxyUrl, sitekey, cycleState) {
 
       if (state.error) {
         console.log(`⛔ Turnstile error ${state.error} on ${safeLog(proxyUrl)} — skipping.`);
-        goodProxies.delete(proxyUrl);
         return null;
       }
 
       if (state.token) {
         if (cycleState.done) return null;
         console.log(`✅ Turnstile token obtained via ${safeLog(proxyUrl)} (len=${state.token.length})`);
-        goodProxies.add(proxyUrl);
 
         // Path A: Let Render exchange the Turnstile token from Render's own IP
         if (!forceProxyBound) {
           const push = await pushToRender({ turnstileToken: state.token });
           if (push.ok) {
             cycleState.done = true;
-            return { secondsLeft: Number(push.data?.secondsLeft || 115) };
+            return { proxyUrl, secondsLeft: Number(push.data?.secondsLeft || 115) };
           }
           if (push.data?.retryWithProxy) {
             console.log("↪️ Render direct /session rejected — switching to proxy-bound JWT mode.");
@@ -350,7 +346,7 @@ async function mintWithProxy(proxyUrl, sitekey, cycleState) {
         });
         if (push.ok) {
           cycleState.done = true;
-          return { secondsLeft: Number(push.data?.secondsLeft || ttl) };
+          return { proxyUrl, secondsLeft: Number(push.data?.secondsLeft || ttl) };
         }
         throw new Error(`Render rejected proxy-bound JWT: HTTP ${push.status}`);
       }
@@ -363,26 +359,23 @@ async function mintWithProxy(proxyUrl, sitekey, cycleState) {
     }
 
     console.log(`⏱️ Turnstile timed out on ${safeLog(proxyUrl)}`);
-    goodProxies.delete(proxyUrl);
     return null;
   } catch (err) {
     console.log(`⚠️ ${safeLog(proxyUrl)} failed: ${(err.message || "").slice(0, 120)}`);
-    goodProxies.delete(proxyUrl);
     return null;
   } finally {
     await browser.close().catch(() => {});
   }
 }
 
-// ---- 8. Parallel Browser Pool for One Refresh Cycle ----
-async function mintInBatch(proxies, sitekey, concurrency = BROWSER_CONCURRENCY) {
-  const queue = proxies.slice();
+// ---- 8. Pull Fresh Proxies from `workingPool` Until One Token Is Delivered ----
+async function mintFromPool(workingPool, sitekey, concurrency = BROWSER_CONCURRENCY) {
   const inFlight = new Set();
   const cycleState = { done: false };
   let result = null;
 
   const launchNext = () => {
-    const proxyUrl = queue.shift();
+    const proxyUrl = workingPool.shift();
     if (!proxyUrl) return;
     const p = mintWithProxy(proxyUrl, sitekey, cycleState)
       .then((res) => {
@@ -393,19 +386,20 @@ async function mintInBatch(proxies, sitekey, concurrency = BROWSER_CONCURRENCY) 
     inFlight.add(p);
   };
 
-  while (!cycleState.done && (queue.length || inFlight.size)) {
-    while (inFlight.size < concurrency && queue.length && !cycleState.done) launchNext();
+  while (!cycleState.done && (workingPool.length || inFlight.size)) {
+    while (inFlight.size < concurrency && workingPool.length && !cycleState.done) {
+      launchNext();
+    }
     if (!inFlight.size) break;
     await Promise.race([...inFlight]);
     if (cycleState.done) break;
   }
 
-  // Wait briefly for remaining browsers in this batch to close cleanly
   await Promise.allSettled([...inFlight]);
   return result;
 }
 
-// ---- Main Continuous 10.5-Minute Loop ----
+// ---- Main Continuous Non-Stop 10.5-Minute Loop (Fresh IP Every Token) ----
 async function run() {
   const started = Date.now();
   const endTime = started + RUN_DURATION_MS;
@@ -426,56 +420,40 @@ async function run() {
   let offset = 0;
   let round = 1;
   let totalDelivered = 0;
+  const workingPool = []; // Queue of verified working proxies not yet used
 
   while (Date.now() < endTime) {
-    let delivered = null;
-
-    // 1) Try already-proven proxies from earlier in this run first (fast path)
-    if (goodProxies.size > 0) {
-      const fastList = [...goodProxies];
-      console.log(`\n⚡ Cycle ${totalDelivered + 1}: reusing ${fastList.length} proven proxy(s)...`);
-      delivered = await mintInBatch(fastList, sitekey, Math.min(BROWSER_CONCURRENCY, fastList.length));
-    }
-
-    // 2) Otherwise scan fresh 200-proxy batches until one succeeds or time runs out
-    while (!delivered && Date.now() < endTime) {
-      if (offset >= allFreeProxies.length) {
-        offset = 0; // Wrap around if we somehow exhausted all 11k+ proxies
-      }
+    // Refill the working proxy queue whenever it runs empty
+    while (workingPool.length === 0 && Date.now() < endTime) {
+      if (offset >= allFreeProxies.length) offset = 0;
       const chunk = allFreeProxies.slice(offset, offset + FREE_BATCH_SIZE);
       offset += FREE_BATCH_SIZE;
 
       console.log(
-        `\n🔄 Round ${round++}: scanning ${chunk.length} proxies (${allFreeProxies.length - offset} remaining)...`
+        `\n🔄 Round ${round++}: scanning ${chunk.length} fresh proxies (${allFreeProxies.length - offset} remaining)...`
       );
-      const workingProxies = await findWorkingProxies(chunk);
-      console.log(`✅ Found ${workingProxies.length} working HTTPS proxies in this batch.`);
-
-      if (workingProxies.length === 0) continue;
-
-      delivered = await mintInBatch(workingProxies, sitekey, BROWSER_CONCURRENCY);
+      const found = await findWorkingProxies(chunk);
+      console.log(`✅ Found ${found.length} working HTTPS proxies.`);
+      workingPool.push(...found);
     }
+
+    if (Date.now() >= endTime) break;
+
+    // Immediately mint the next token using fresh IP(s) from the queue — no 80s sleep
+    console.log(
+      `\n⚡ Cycle ${totalDelivered + 1}: minting with fresh IP (${workingPool.length} queued, ` +
+      `${Math.max(0, Math.round((endTime - Date.now()) / 1000))}s left in run)...`
+    );
+    const delivered = await mintFromPool(workingPool, sitekey, BROWSER_CONCURRENCY);
 
     if (delivered) {
       totalDelivered++;
-      const remainingRunMs = endTime - Date.now();
-      const waitSec = Math.max(15, (delivered.secondsLeft || 115) - REFRESH_BUFFER_SEC);
-      const waitMs = waitSec * 1000;
-
       console.log(
-        `🎉 Token #${totalDelivered} active on Render (ttl=${delivered.secondsLeft}s). ` +
-        `Run time left: ${Math.max(0, Math.round(remainingRunMs / 1000))}s.`
+        `🎉 Token #${totalDelivered} pushed via ${safeLog(delivered.proxyUrl)} ` +
+        `(ttl=${delivered.secondsLeft}s). Immediately rotating to next IP...`
       );
-
-      if (remainingRunMs <= 15000) {
-        console.log("🏁 Run window complete — handing off to next scheduled run.");
-        break;
-      }
-
-      const actualSleepMs = Math.min(waitMs, remainingRunMs - 10000);
-      if (actualSleepMs > 0) {
-        console.log(`⏳ Sleeping ${Math.round(actualSleepMs / 1000)}s before next refresh...`);
-        await sleep(actualSleepMs);
+      if (Date.now() + CYCLE_DELAY_MS < endTime) {
+        await sleep(CYCLE_DELAY_MS);
       }
     }
   }
@@ -489,7 +467,7 @@ async function run() {
     throw new Error("No tokens were delivered before the run window ended.");
   }
 
-  console.log(`✅ Finished cleanly. Total tokens delivered this run: ${totalDelivered}`);
+  console.log(`✅ Finished cleanly. Total fresh-IP tokens delivered this run: ${totalDelivered}`);
   process.exit(0);
 }
 
