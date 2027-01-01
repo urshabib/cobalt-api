@@ -4,7 +4,7 @@ const fs = require("fs");
 const path = require("path");
 const { HttpsProxyAgent } = require("https-proxy-agent");
 
-const SITE_URL = "https://cobalt.meowing.de";
+const SITE_URL = "https://cobalt.meowing.de/";
 const API_BASE = "https://cobalt-api.meowing.de";
 const DEFAULT_SITEKEY = "0x4AAAAAABhzartpLFFY4gsC";
 
@@ -14,16 +14,16 @@ const RENDER_AUTH_URL = (
 const RENDER_AUTH_SECRET = (process.env.RENDER_AUTH_SECRET || "").trim();
 
 const FREE_BATCH_SIZE = 200;       // Scan 200 proxies per round
-const PROXY_TEST_CONCURRENCY = 50; // Test 50 proxies simultaneously
-const BROWSER_CONCURRENCY = 3;     // Run 3 headed Chrome instances in parallel
-const RUN_BUDGET_MS = 11 * 60 * 1000; // 11 min max budget inside 14 min job
+const PROXY_TEST_CONCURRENCY = 80; // Test 80 proxies simultaneously
+const BROWSER_CONCURRENCY = 4;     // Run 4 headed Chrome instances in parallel
+const RUN_BUDGET_MS = 11 * 60 * 1000;
 const ARTIFACT_DIR = path.join(process.cwd(), "debug-artifacts");
 
 process.on("unhandledRejection", (e) => console.error("Unhandled:", e?.message || e));
 
-const safeLog = (p) => p.replace(/:\/\/[^@]+@/, "://***@");
+const safeLog = (p) => (p ? p.replace(/:\/\/[^@]+@/, "://***@") : "DIRECT (no proxy)");
 
-// ---- 1. Free Proxy Feeds (HTTP/HTTPS) ----
+// ---- 1. Free Proxy Feeds ----
 const FREE_PROXY_FEEDS = [
   "https://raw.githubusercontent.com/monosans/proxy-list/main/proxies/http.txt",
   "https://raw.githubusercontent.com/TheSpeedX/PROXY-List/master/http.txt",
@@ -45,21 +45,17 @@ async function fetchAllFreeProxies() {
         for (let line of text.split(/\r?\n/)) {
           line = line.trim();
           if (!line || line.startsWith("#")) continue;
-          // Extract ip:port if feed has extra columns
           const match = line.match(/(\d{1,3}(?:\.\d{1,3}){3}:\d{2,5})/);
-          if (!match) continue;
-          const proxyUrl = `http://${match[1]}`;
-          set.add(proxyUrl);
+          if (match) set.add(`http://${match[1]}`);
         }
       } catch {}
     })
   );
-  // Shuffle so every run tries fresh IPs first
   return [...set].sort(() => Math.random() - 0.5);
 }
 
-// ---- 2. Fast Connectivity Scanner (tests directly against cobalt.meowing.de) ----
-function testHttpProxy(proxyUrl, timeoutMs = 5500) {
+// ---- 2. Verify Proxy Can Reach Cloudflare Turnstile Over Valid TLS ----
+function testCloudflareProxy(proxyUrl, timeoutMs = 4500) {
   return new Promise((resolve) => {
     const start = Date.now();
     let settled = false;
@@ -77,20 +73,32 @@ function testHttpProxy(proxyUrl, timeoutMs = 5500) {
     try {
       req = https.request(
         {
-          hostname: "cobalt.meowing.de",
+          hostname: "challenges.cloudflare.com",
           port: 443,
-          path: "/",
+          path: "/turnstile/v0/api.js",
           method: "GET",
           headers: { "User-Agent": "Mozilla/5.0" },
           agent,
         },
         (res) => {
-          res.resume();
-          done(
-            res.statusCode >= 200 && res.statusCode < 400
-              ? { proxyUrl, ms: Date.now() - start }
-              : null
-          );
+          if (res.statusCode !== 200) {
+            res.resume();
+            return done(null);
+          }
+          let chunk = "";
+          res.setEncoding("utf8");
+          res.on("data", (d) => {
+            chunk += d;
+            if (chunk.length > 200) {
+              res.destroy();
+              const valid = /turnstile|cloudflare/i.test(chunk);
+              done(valid ? { proxyUrl, ms: Date.now() - start } : null);
+            }
+          });
+          res.on("end", () => {
+            done(/turnstile|cloudflare/i.test(chunk) ? { proxyUrl, ms: Date.now() - start } : null);
+          });
+          res.on("error", () => done(null));
         }
       );
       req.on("error", () => done(null));
@@ -101,12 +109,12 @@ function testHttpProxy(proxyUrl, timeoutMs = 5500) {
   });
 }
 
-async function findWorkingHttpProxies(proxiesToTest) {
-  console.log(`🔎 Scanning ${proxiesToTest.length} proxies against cobalt.meowing.de...`);
+async function findWorkingProxies(proxiesToTest) {
+  console.log(`🔎 Scanning ${proxiesToTest.length} proxies against challenges.cloudflare.com...`);
   const working = [];
   for (let i = 0; i < proxiesToTest.length; i += PROXY_TEST_CONCURRENCY) {
     const batch = proxiesToTest.slice(i, i + PROXY_TEST_CONCURRENCY);
-    const results = await Promise.all(batch.map((p) => testHttpProxy(p, 5500)));
+    const results = await Promise.all(batch.map((p) => testCloudflareProxy(p, 4500)));
     for (const r of results) if (r) working.push(r);
   }
   working.sort((a, b) => a.ms - b.ms);
@@ -121,8 +129,8 @@ function parseProxyForChrome(proxyUrl) {
   return cfg;
 }
 
-// ---- 3. Exchange Turnstile Token for Cobalt JWT (via same proxy) ----
-function exchangeSessionViaProxy(turnstileToken, proxyUrl) {
+// ---- 3. Exchange Turnstile Token for Cobalt Session JWT ----
+function exchangeSession(turnstileToken, proxyUrl) {
   return new Promise((resolve, reject) => {
     const agent = proxyUrl ? new HttpsProxyAgent(proxyUrl) : undefined;
     let settled = false;
@@ -158,9 +166,7 @@ function exchangeSessionViaProxy(turnstileToken, proxyUrl) {
           res.on("end", () => {
             try {
               const json = JSON.parse(raw);
-              if (res.statusCode === 200 && json.token) {
-                return done(null, json);
-              }
+              if (res.statusCode === 200 && json.token) return done(null, json);
               return done(new Error(`HTTP ${res.statusCode}: ${raw.slice(0, 200)}`));
             } catch {
               return done(new Error(`Non-JSON HTTP ${res.statusCode}: ${raw.slice(0, 200)}`));
@@ -184,7 +190,6 @@ async function clickTurnstile(page) {
       const el = await frame.frameElement();
       const box = await el.boundingBox();
       if (!box || box.width === 0) continue;
-      // Human-like slight jitter around checkbox coordinates
       const x = box.x + 28 + Math.random() * 8;
       const y = box.y + box.height / 2 + (Math.random() * 4 - 2);
       await page.mouse.move(x, y, { steps: 10 });
@@ -195,75 +200,96 @@ async function clickTurnstile(page) {
   return false;
 }
 
-// ---- 5. Mint Turnstile Token + Cobalt JWT with One Proxy ----
-async function mintWithProxy(proxyUrl) {
-  console.log(`\n🔐 Launching headed Chrome via ${safeLog(proxyUrl)}`);
-  const browser = await chromium.launch({
+// ---- 5. Minimal Turnstile-Only Page on cobalt.meowing.de Origin ----
+function buildMinimalTurnstileHtml(sitekey) {
+  return `<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <title>cobalt</title>
+  <script src="https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit" async defer></script>
+</head>
+<body style="margin:40px;background:#111;color:#fff;">
+  <div id="ts"></div>
+  <script>
+    window.__tsToken = null;
+    window.__tsError = null;
+    function mount() {
+      if (!window.turnstile) return setTimeout(mount, 100);
+      window.turnstile.render('#ts', {
+        sitekey: '${sitekey}',
+        callback: function(token) { window.__tsToken = token; },
+        'error-callback': function(code) { window.__tsError = String(code || 'unknown'); }
+      });
+    }
+    mount();
+  </script>
+</body>
+</html>`;
+}
+
+// ---- 6. Mint Turnstile Token + Cobalt JWT ----
+async function mintWithProxy(proxyUrl, sitekey) {
+  console.log(`🔐 Launching headed Chrome via ${safeLog(proxyUrl)}`);
+  const launchOpts = {
     headless: false,
     channel: "chrome",
-    proxy: parseProxyForChrome(proxyUrl),
     args: [
       "--no-sandbox",
       "--disable-dev-shm-usage",
       "--disable-blink-features=AutomationControlled",
       "--window-size=1280,720",
     ],
-  });
+  };
+  if (proxyUrl) launchOpts.proxy = parseProxyForChrome(proxyUrl);
 
-  const context = await browser.newContext({
-    viewport: { width: 1280, height: 720 },
-  });
-
-  // Speed up proxy loading by blocking heavy static assets (keep scripts/iframes intact)
-  await context.route("**/*", (route) => {
-    const t = route.request().resourceType();
-    if (["image", "media", "font"].includes(t)) return route.abort();
-    return route.continue();
-  });
-
+  const browser = await chromium.launch(launchOpts);
+  const context = await browser.newContext({ viewport: { width: 1280, height: 720 } });
   const page = await context.newPage();
 
-  try {
-    await page.goto(SITE_URL, { waitUntil: "domcontentloaded", timeout: 35000 });
-
-    const html = await page.content();
-    if (/access denied|you have been blocked|cf-error-details/i.test(html)) {
-      console.log(`⛔ Cloudflare hard-blocked ${safeLog(proxyUrl)} — skipping.`);
-      return null;
+  // Serve minimal Turnstile HTML on the exact cobalt.meowing.de origin
+  await page.route("https://cobalt.meowing.de/**", (route) => {
+    if (route.request().resourceType() === "document") {
+      return route.fulfill({
+        status: 200,
+        contentType: "text/html; charset=utf-8",
+        body: buildMinimalTurnstileHtml(sitekey),
+      });
     }
+    return route.abort();
+  });
 
-    await page.waitForFunction(() => !!window.turnstile, { timeout: 25000 });
-    console.log(`🧩 window.turnstile loaded on ${safeLog(proxyUrl)}`);
+  try {
+    await page.goto(SITE_URL, { waitUntil: "domcontentloaded", timeout: 15000 });
+    await page.waitForFunction(() => !!window.turnstile, { timeout: 18000 });
 
-    const deadline = Date.now() + 45000;
+    const deadline = Date.now() + 28000;
     let clicks = 0;
 
     while (Date.now() < deadline) {
-      const token = await page.evaluate(() => {
-        try {
-          if (window.turnstile && typeof window.turnstile.getResponse === "function") {
-            const t = window.turnstile.getResponse();
-            if (t) return t;
-          }
-        } catch {}
-        const inp = document.querySelector('input[name="cf-turnstile-response"]');
-        return inp && inp.value ? inp.value : null;
-      });
+      const state = await page.evaluate(() => ({
+        token: window.__tsToken || null,
+        error: window.__tsError || null,
+      }));
 
-      if (token) {
-        console.log(`✅ Turnstile token obtained via ${safeLog(proxyUrl)} (len=${token.length})`);
-        // Exchange immediately via the same proxy
+      if (state.error) {
+        console.log(`⛔ Turnstile error ${state.error} on ${safeLog(proxyUrl)} — skipping fast.`);
+        return null;
+      }
+
+      if (state.token) {
+        console.log(`✅ Turnstile token obtained via ${safeLog(proxyUrl)} (len=${state.token.length})`);
         try {
-          const session = await exchangeSessionViaProxy(token, proxyUrl);
-          console.log(`🎟️ Cobalt session JWT OK (ttl=${session.exp}s)`);
+          const session = await exchangeSession(state.token, proxyUrl);
+          console.log(`🎟️ Cobalt JWT OK (ttl=${session.exp}s)`);
           return {
             token: session.token,
             exp: Math.floor(Date.now() / 1000) + Number(session.exp || 120),
           };
         } catch (exErr) {
-          console.log(`⚠️ Same-proxy /session failed (${exErr.message}), trying direct /session...`);
-          const directSession = await exchangeSessionViaProxy(token, null);
-          console.log(`🎟️ Cobalt session JWT OK via direct (ttl=${directSession.exp}s)`);
+          console.log(`⚠️ Proxy /session failed (${exErr.message}), retrying /session direct...`);
+          const directSession = await exchangeSession(state.token, null);
+          console.log(`🎟️ Cobalt JWT OK via direct (ttl=${directSession.exp}s)`);
           return {
             token: directSession.token,
             exp: Math.floor(Date.now() / 1000) + Number(directSession.exp || 120),
@@ -271,25 +297,25 @@ async function mintWithProxy(proxyUrl) {
         }
       }
 
-      if (clicks < 4) {
+      if (clicks < 3) {
         const clicked = await clickTurnstile(page);
         if (clicked) clicks++;
       }
-      await page.waitForTimeout(1500);
+      await page.waitForTimeout(1200);
     }
 
     console.log(`⏱️ Turnstile timed out on ${safeLog(proxyUrl)}`);
     return null;
   } catch (err) {
-    console.log(`⚠️ Proxy ${safeLog(proxyUrl)} failed: ${(err.message || "").slice(0, 120)}`);
+    console.log(`⚠️ ${safeLog(proxyUrl)} failed: ${(err.message || "").slice(0, 110)}`);
     return null;
   } finally {
     await browser.close().catch(() => {});
   }
 }
 
-// ---- 6. Parallel Browser Pool (First Valid JWT Wins) ----
-async function mintInBatch(proxies, concurrency = BROWSER_CONCURRENCY) {
+// ---- 7. Parallel Browser Pool ----
+async function mintInBatch(proxies, sitekey, concurrency = BROWSER_CONCURRENCY) {
   const queue = proxies.slice();
   const inFlight = new Set();
   let winner = null;
@@ -297,7 +323,7 @@ async function mintInBatch(proxies, concurrency = BROWSER_CONCURRENCY) {
   const launchNext = () => {
     const proxyUrl = queue.shift();
     if (!proxyUrl) return;
-    const p = mintWithProxy(proxyUrl)
+    const p = mintWithProxy(proxyUrl, sitekey)
       .then((res) => {
         if (res && !winner) winner = res;
       })
@@ -307,9 +333,7 @@ async function mintInBatch(proxies, concurrency = BROWSER_CONCURRENCY) {
   };
 
   while (!winner && (queue.length || inFlight.size)) {
-    while (inFlight.size < concurrency && queue.length && !winner) {
-      launchNext();
-    }
+    while (inFlight.size < concurrency && queue.length && !winner) launchNext();
     if (!inFlight.size) break;
     await Promise.race([...inFlight]);
     if (winner) break;
@@ -317,11 +341,9 @@ async function mintInBatch(proxies, concurrency = BROWSER_CONCURRENCY) {
   return winner;
 }
 
-// ---- 7. Push JWT to Render ----
+// ---- 8. Push JWT to Render ----
 async function pushToRender(session) {
-  if (!RENDER_AUTH_SECRET) {
-    throw new Error("RENDER_AUTH_SECRET is missing.");
-  }
+  if (!RENDER_AUTH_SECRET) throw new Error("RENDER_AUTH_SECRET is missing.");
   console.log(`\n🚀 Pushing JWT to ${RENDER_AUTH_URL}...`);
   const res = await fetch(RENDER_AUTH_URL, {
     method: "POST",
@@ -341,21 +363,26 @@ async function pushToRender(session) {
 async function run() {
   const started = Date.now();
 
-  // Verify live sitekey (informational)
+  let sitekey = DEFAULT_SITEKEY;
   try {
     const info = await fetch(`${API_BASE}/`, { signal: AbortSignal.timeout(10000) }).then((r) =>
       r.json()
     );
-    console.log(`[1/3] Live sitekey: ${info?.cobalt?.turnstileSitekey || DEFAULT_SITEKEY}`);
-  } catch {
-    console.log(`[1/3] Using default sitekey: ${DEFAULT_SITEKEY}`);
+    if (info?.cobalt?.turnstileSitekey) sitekey = info.cobalt.turnstileSitekey;
+  } catch {}
+  console.log(`[1/3] Live sitekey: ${sitekey}`);
+
+  // Fast direct attempt first (takes ~10s; if it works, no proxy needed)
+  const directSession = await mintWithProxy(null, sitekey);
+  if (directSession) {
+    await pushToRender(directSession);
+    console.log("🎉 DONE: Fresh Cobalt JWT delivered to Render (direct).");
+    process.exit(0);
   }
 
   const allFreeProxies = await fetchAllFreeProxies();
   console.log(`[2/3] Loaded ${allFreeProxies.length} unique free proxies.`);
-  if (allFreeProxies.length === 0) {
-    throw new Error("No free proxies could be fetched from feeds.");
-  }
+  if (allFreeProxies.length === 0) throw new Error("No free proxies fetched.");
 
   let offset = 0;
   let round = 1;
@@ -365,14 +392,14 @@ async function run() {
     offset += FREE_BATCH_SIZE;
 
     console.log(
-      `\n🔄 Round ${round++}: testing ${chunk.length} proxies (${allFreeProxies.length - offset} remaining)...`
+      `\n🔄 Round ${round++}: scanning ${chunk.length} proxies (${allFreeProxies.length - offset} remaining)...`
     );
-    const workingProxies = await findWorkingHttpProxies(chunk);
-    console.log(`✅ Found ${workingProxies.length} working proxies in this batch.`);
+    const workingProxies = await findWorkingProxies(chunk);
+    console.log(`✅ Found ${workingProxies.length} Cloudflare-ready proxies in this batch.`);
 
     if (workingProxies.length === 0) continue;
 
-    const session = await mintInBatch(workingProxies, BROWSER_CONCURRENCY);
+    const session = await mintInBatch(workingProxies, sitekey, BROWSER_CONCURRENCY);
     if (session) {
       await pushToRender(session);
       console.log("🎉 DONE: Fresh Cobalt JWT delivered to Render.");
