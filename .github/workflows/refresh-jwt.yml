@@ -1,56 +1,64 @@
 name: Refresh Cobalt JWT
 
-# Runs every 5 minutes. Each run grabs a fresh Turnstile token,
-# exchanges it for a cobalt session JWT, and pushes it to your Render API.
-#
-# Token source: real Chrome launched through working residential proxies
-# (free proxy pool tested in batches). No external captcha-solver server required.
-# CapSolver is a last-resort fallback only if CAPSOLVER_KEY is set.
 on:
   schedule:
     - cron: "*/5 * * * *"
-  workflow_dispatch: # lets you trigger a run manually from the Actions tab
+  workflow_dispatch:
 
-# Only one run at a time (the JWT is single-use)
-concurrency: cobalt-jwt-refresh
+concurrency:
+  group: refresh-cobalt-jwt
+  cancel-in-progress: true
 
 jobs:
-  refresh:
+  refresh-jwt:
     runs-on: ubuntu-latest
     timeout-minutes: 5
 
     steps:
-      - name: Checkout
+      - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Set up Node.js
-        uses: actions/setup-node@v4
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
         with:
-          node-version: "20"
+          python-version: "3.12"
+          cache: "pip"
+          cache-dependency-path: "scripts/requirements.txt"
 
-      - name: Install dependencies
-        working-directory: scripts
-        run: npm install
+      - name: Install Xvfb & system dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq xvfb libgtk-3-0 libdbus-glib-1-2 libxt6 libasound2t64 || \
+          sudo apt-get install -y -qq xvfb libgtk-3-0 libdbus-glib-1-2 libxt6 libasound2
 
-      # patchright's Chromium is self-contained; real Chrome installed via channel fallback.
-      - name: Install patchright browsers (Chromium + real Chrome)
-        working-directory: scripts
-        run: npx patchright install chromium --with-deps && npx patchright install chrome || true
+      - name: Install Python dependencies
+        run: pip install -r scripts/requirements.txt
 
-      - name: Fetch JWT and push to Render
-        working-directory: scripts
+      - name: Cache Camoucat browser binary
+        id: camoucat-cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cache/camoucat
+            ~/.cache/camoufox
+          key: camoucat-browser-v1-${{ runner.os }}-${{ hashFiles('scripts/requirements.txt') }}
+
+      - name: Fetch Camoucat browser (only on cache miss)
+        if: steps.camoucat-cache.outputs.cache-hit != 'true'
+        run: python -m camoucat fetch
+
+      - name: Grab Turnstile token, exchange JWT, and push to Render
         env:
+          CAMOUCAT_VIRTUAL_DISPLAY_SIZE: "1920x1080x24"
           RENDER_AUTH_URL: ${{ secrets.RENDER_AUTH_URL }}
           RENDER_AUTH_SECRET: ${{ secrets.RENDER_AUTH_SECRET }}
-          CAPSOLVER_KEY: ${{ secrets.CAPSOLVER_KEY }}
-          PROXY_LIST: ${{ secrets.PROXY_LIST }}
-        # xvfb-run: headed Chromium under a virtual display (Turnstile blocks headless)
-        run: xvfb-run --auto-servernum node fetch-jwt.js
+        run: python scripts/fetch_jwt.py
 
-      - name: Upload failure screenshot
+      - name: Upload failure artifacts
         if: failure()
         uses: actions/upload-artifact@v4
         with:
-          name: turnstile-fail
-          path: scripts/turnstile-fail.png
+          name: turnstile-debug-${{ github.run_id }}
+          path: debug-artifacts/
           if-no-files-found: ignore
+          retention-days: 3
