@@ -19,7 +19,7 @@ const RUN_DURATION_MS = 10.5 * 60 * 1000;
 const CYCLE_DELAY_MS = 1500;
 const ARTIFACT_DIR = path.join(process.cwd(), "debug-artifacts");
 
-// Guaranteed seed instance (always included)
+// Guaranteed fallback seed
 const SEED_INSTANCES = [
   { apiBase: "https://cobalt-api.meowing.de", siteOrigin: "https://cobalt.meowing.de" },
 ];
@@ -29,190 +29,99 @@ process.on("unhandledRejection", (e) => console.error("Unhandled:", e?.message |
 const safeLog = (p) => p.replace(/:\/\/[^@]+@/, "://***@");
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-// ---- 1. Discover Working YouTube-Enabled Cobalt Instances from cobalt.directory ----
-function guessSiteOrigin(apiBase, frontendHint) {
-  if (frontendHint) {
-    try {
-      const u = new URL(frontendHint.startsWith("http") ? frontendHint : `https://${frontendHint}`);
-      return u.origin;
-    } catch {}
-  }
+// ---- 1. Scrape Working YouTube Instances from cobalt.directory (exact table scraper) ----
+async function scrapeWorkingInstances() {
+  console.log(`[1/3] Scraping ${DIRECTORY_PAGE_URL} for ✅ working YouTube instances...`);
+  const browser = await chromium.launch({
+    headless: false,
+    channel: "chrome",
+    args: ["--no-sandbox", "--disable-dev-shm-usage", "--window-size=1280,720"],
+  });
+
   try {
-    const u = new URL(apiBase);
-    const host = u.hostname
-      .replace(/^cobalt-api\./i, "cobalt.")
-      .replace(/^api\./i, "");
-    return `https://${host}`;
-  } catch {
-    return apiBase;
-  }
-}
-
-function addCandidateVariants(map, rawUrl, frontendHint = null) {
-  if (!rawUrl || typeof rawUrl !== "string") return;
-  let cleaned = rawUrl.trim();
-  if (!cleaned) return;
-  if (!cleaned.startsWith("http")) cleaned = `https://${cleaned}`;
-  try {
-    const u = new URL(cleaned);
-    // Ignore directory / social / github links
-    if (/cobalt\.directory|github\.com|discord\.|twitter\.|x\.com|youtube\.com|youtu\.be|cloudflare\.com/i.test(u.hostname)) {
-      return;
-    }
-    const base = u.origin;
-    const siteOrigin = guessSiteOrigin(base, frontendHint);
-    if (!map.has(base)) {
-      map.set(base, { apiBase: base, siteOrigin });
-    }
-  } catch {}
-}
-
-// Parse any JSON payload returned by cobalt.directory's backend APIs
-function extractFromJsonPayload(data, map) {
-  const items = Array.isArray(data)
-    ? data
-    : Array.isArray(data?.data)
-      ? data.data
-      : Array.isArray(data?.instances)
-        ? data.instances
-        : [];
-
-  for (const item of items) {
-    if (!item || typeof item !== "object") continue;
-
-    // Skip instances explicitly marked down for YouTube
-    const yt = item?.services?.youtube ?? item?.tests?.youtube ?? item?.youtube;
-    if (yt === false || yt === "false" || yt === "down" || yt === "fail" || yt === "red") {
-      continue;
-    }
-    if (item?.online === false || item?.status === "down") continue;
-
-    const api = item?.api || item?.apiUrl || item?.url || item?.domain;
-    const frontend = item?.frontend || item?.frontEnd || item?.web || item?.site || null;
-    if (api) addCandidateVariants(map, api, frontend);
-  }
-}
-
-// Open https://cobalt.directory/service#youtube in Chrome, sniff its JSON & scrape green/working rows
-async function scrapeCobaltDirectory(map) {
-  console.log(`[1/3] Opening ${DIRECTORY_PAGE_URL} to discover working YouTube APIs...`);
-  let browser;
-  try {
-    browser = await chromium.launch({
-      headless: false,
-      channel: "chrome",
-      args: ["--no-sandbox", "--disable-dev-shm-usage", "--window-size=1280,720"],
-    });
-    const context = await browser.newContext({ viewport: { width: 1280, height: 720 } });
-    const page = await context.newPage();
-
-    // Sniff any JSON API responses the directory page itself makes
-    page.on("response", async (res) => {
-      try {
-        const ct = res.headers()["content-type"] || "";
-        if (!ct.includes("application/json")) return;
-        const json = await res.json().catch(() => null);
-        if (json) extractFromJsonPayload(json, map);
-      } catch {}
+    const page = await browser.newPage();
+    await page.goto(DIRECTORY_PAGE_URL, {
+      waitUntil: "domcontentloaded",
+      timeout: 60000,
     });
 
-    await page.goto(DIRECTORY_PAGE_URL, { waitUntil: "networkidle", timeout: 30000 }).catch(() => {});
-    await page.waitForTimeout(3000);
+    // Select YouTube if the page hasn't selected it automatically
+    const youtube = page.getByText("YouTube", { exact: true });
+    if (await youtube.count()) {
+      await youtube.first().click();
+    }
 
-    // Scrape rendered DOM for rows/cards with green/working indicators
-    const domUrls = await page.evaluate(() => {
-      const found = [];
-      const isGreenColor = (colorStr) => {
-        const m = (colorStr || "").match(/rgba?\((\d+),\s*(\d+),\s*(\d+)/);
-        if (!m) return false;
-        const r = Number(m[1]), g = Number(m[2]), b = Number(m[3]);
-        return g > 110 && g > r + 25 && g > b + 15;
-      };
+    // Wait for the rendered status table
+    await page.waitForTimeout(2000);
 
-      const rows = document.querySelectorAll("tr, li, article, [class*='card'], [class*='row'], [class*='instance'], [class*='item']");
-      for (const row of rows) {
-        const text = (row.innerText || "").toLowerCase();
-        const cls = (row.className || "").toString().toLowerCase();
+    const results = await page.evaluate(() => {
+      const output = [];
+      const seen = new Set();
 
-        // Check if this row has a green badge/dot/text or "working"/"online" indicator
-        let hasGreen = /green|emerald|lime|success|working|online|ok/.test(cls);
-        if (!hasGreen) {
-          const badges = row.querySelectorAll("span, div, td, svg, i, p");
-          for (const el of badges) {
-            const c = (el.className || "").toString().toLowerCase();
-            if (/green|emerald|lime|success|up|ok/.test(c)) {
-              hasGreen = true;
-              break;
-            }
-            const style = window.getComputedStyle(el);
-            if (isGreenColor(style.backgroundColor) || isGreenColor(style.color)) {
-              hasGreen = true;
-              break;
-            }
+      for (const table of document.querySelectorAll("table")) {
+        const rows = [...table.querySelectorAll("tr")];
+
+        const header = rows.find((row) => {
+          const text = row.innerText.toLowerCase();
+          return (
+            text.includes("frontend") &&
+            text.includes("api") &&
+            text.includes("working")
+          );
+        });
+
+        if (!header) continue;
+
+        for (const row of rows) {
+          const cells = [...row.querySelectorAll("td")];
+          if (cells.length < 4) continue;
+
+          const working = cells[3].innerText.trim();
+          if (!working.includes("✅")) continue;
+
+          const frontend =
+            cells[0].querySelector("a")?.href ||
+            cells[0].innerText.trim();
+
+          const api = cells[1].innerText.trim();
+          if (!frontend || !api) continue;
+
+          const normalize = (value) =>
+            /^https?:\/\//i.test(value) ? value : `https://${value}`;
+
+          const item = {
+            frontend: normalize(frontend),
+            api: normalize(api).replace(/\/+$/, ""),
+            working: true,
+          };
+
+          const key = `${item.frontend}|${item.api}`;
+          if (!seen.has(key)) {
+            seen.add(key);
+            output.push(item);
           }
         }
-
-        // Skip rows explicitly marked red/down/offline if no green indicator
-        if (!hasGreen && /offline|down|error|fail|dead/.test(text)) continue;
-        if (!hasGreen) continue;
-
-        // Extract hrefs or plain domain strings from this green row
-        for (const a of row.querySelectorAll("a[href^='http']")) {
-          found.push(a.href);
-        }
-        const domainMatches = text.match(/https?:\/\/[a-z0-9.-]+\.[a-z]{2,}(?:\/[^\s]*)?/gi) || [];
-        for (const u of domainMatches) found.push(u);
       }
 
-      // Fallback: if no rows matched, grab all external http links on the page
-      if (found.length === 0) {
-        for (const a of document.querySelectorAll("a[href^='http']")) {
-          found.push(a.href);
-        }
-      }
-      return [...new Set(found)];
+      return output;
     });
 
-    for (const u of domUrls) {
-      addCandidateVariants(map, u);
-    }
+    console.log(`[1/3] Scraped ${results.length} ✅ working instances from cobalt.directory.`);
+    return results;
   } catch (err) {
-    console.log(`[1/3] Directory scrape warning: ${(err.message || "").slice(0, 120)}`);
+    console.log(`[1/3] Directory scraper error: ${(err.message || "").slice(0, 140)}`);
+    return [];
   } finally {
-    await browser?.close().catch(() => {});
+    await browser.close().catch(() => {});
   }
 }
 
-async function discoverDirectoryCandidates() {
-  const map = new Map();
-  for (const s of SEED_INSTANCES) map.set(s.apiBase, s);
-
-  // 1) Scrape cobalt.directory/service#youtube (sniffs live JSON + green DOM rows)
-  await scrapeCobaltDirectory(map);
-
-  // 2) Expand any frontend domain into likely API hostnames if needed
-  const expanded = new Map(map);
-  for (const { apiBase, siteOrigin } of map.values()) {
-    try {
-      const host = new URL(apiBase).hostname;
-      if (!host.startsWith("api.") && !host.startsWith("cobalt-api.")) {
-        const apiGuess = `https://api.${host}`;
-        if (!expanded.has(apiGuess)) {
-          expanded.set(apiGuess, { apiBase: apiGuess, siteOrigin });
-        }
-      }
-    } catch {}
-  }
-
-  return [...expanded.values()];
-}
-
-// Probe GET / on each candidate to verify it's a real Cobalt API that supports YouTube
+// Probe GET / on each scraped API to confirm it responds and check its Turnstile sitekey
 async function probeInstance(candidate) {
   try {
     const res = await fetch(`${candidate.apiBase}/`, {
       headers: { Accept: "application/json", "User-Agent": "Mozilla/5.0" },
-      signal: AbortSignal.timeout(7000),
+      signal: AbortSignal.timeout(8000),
     });
     if (!res.ok) return null;
     const info = await res.json();
@@ -235,26 +144,36 @@ async function probeInstance(candidate) {
 }
 
 async function discoverLiveInstances() {
-  const candidates = await discoverDirectoryCandidates();
-  console.log(`[1/3] Probing ${candidates.length} discovered Cobalt candidates...`);
+  const map = new Map();
+
+  // 1) Add scraped working instances first
+  const scraped = await scrapeWorkingInstances();
+  for (const item of scraped) {
+    try {
+      const apiBase = new URL(item.api).origin;
+      const siteOrigin = new URL(item.frontend).origin;
+      if (!map.has(apiBase)) {
+        map.set(apiBase, { apiBase, siteOrigin });
+      }
+    } catch {}
+  }
+
+  // 2) Ensure seed instance is always included as fallback
+  for (const s of SEED_INSTANCES) {
+    if (!map.has(s.apiBase)) map.set(s.apiBase, s);
+  }
+
+  const candidates = [...map.values()];
+  console.log(`[1/3] Probing ${candidates.length} Cobalt APIs...`);
   const probed = await Promise.all(candidates.map(probeInstance));
   const live = probed.filter(Boolean);
 
-  const unique = [];
-  const seen = new Set();
   for (const inst of live) {
-    if (!seen.has(inst.apiBase)) {
-      seen.add(inst.apiBase);
-      unique.push(inst);
-    }
-  }
-
-  for (const inst of unique) {
     console.log(
-      `      • ${inst.apiBase} (${inst.open ? "OPEN" : "Turnstile"} | origin: ${inst.siteOrigin})`
+      `      • ${inst.apiBase} (${inst.open ? "OPEN" : "Turnstile"} | frontend: ${inst.siteOrigin})`
     );
   }
-  return unique;
+  return live;
 }
 
 // ---- 2. Free Proxy Feeds (SOCKS5 + HTTP) ----
